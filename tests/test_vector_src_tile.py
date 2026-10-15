@@ -36,6 +36,9 @@ def test_vector_src_tile_intersects_data(sample_vector_data):
 
     tile: VectorSrcTile = VectorSrcTile("60N_010E", layer.grid, layer)
     assert tile.src_vector_intersects()
+    assert tile.feature_count > 0
+    assert tile.total_vertices > 0
+    assert tile.complexity_score == tile.feature_count + tile.total_vertices
 
 
 def test_vector_src_tile_intersects_surrounding_tiles(sample_vector_data):

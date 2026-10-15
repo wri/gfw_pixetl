@@ -73,3 +73,29 @@ def test_rasterize_reservation_never_below_floor(monkeypatch):
     monkeypatch.setattr(GLOBALS, "vector_rasterize_reservation_floor_gib", 0.5)
 
     assert VectorPipe(layer)._rasterize_reservation_bytes() == GIB // 2
+
+
+def test_create_tiles_front_loads_complex_tiles():
+    simple, complex_, medium = (
+        VectorSrcTile(tile_id, some_grid, layer) for tile_id in SUBSET_1x1_IDS[:3]
+    )
+    simple.complexity_score = 1
+    complex_.complexity_score = 100
+    medium.complexity_score = 10
+    pipe = VectorPipe(layer)
+    pipe.tiles_to_process = 3
+    built = []
+
+    def build_pipe(tiles, workers):
+        built.extend(tiles)
+
+    with (
+        mock.patch.object(
+            VectorPipe, "collect_tiles", return_value=[simple, complex_, medium]
+        ),
+        mock.patch.object(VectorPipe, "_build_pipe", side_effect=build_pipe),
+        mock.patch.object(VectorPipe, "_process_pipe", return_value=([], [], [], [])),
+    ):
+        pipe.create_tiles(overwrite=False)
+
+    assert built == [complex_, medium, simple]
