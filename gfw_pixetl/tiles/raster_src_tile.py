@@ -84,6 +84,10 @@ class RasterSrcTile(Tile):
     def __init__(self, tile_id: str, grid: Grid, layer: RasterSrcLayer) -> None:
         super().__init__(tile_id, grid, layer)
         self.layer: RasterSrcLayer = layer
+        # See GLOBALS.raster_gdal_cachemax_mb for why this is a separate
+        # setting from raster_window_target_mb, and the reasoning behind
+        # its current value.
+        self.gdal_cachemax_mb: int = GLOBALS.raster_gdal_cachemax_mb
 
     @lazy_property
     def src(self) -> RasterSource:
@@ -234,6 +238,12 @@ class RasterSrcTile(Tile):
         chunk_size = _gdal_cache_size(self._block_byte_size(), self._max_blocks)
         with rasterio.Env(
             **GDAL_ENV,
+            # A real int, not routed through GDAL_ENV's stringified dict --
+            # rasterio.Env(**kwargs) requires an int for this specific
+            # option (see just_copy_geotiff(), which hit the same
+            # requirement first). Bounds the general block cache; VSI
+            # /curl caching below is sized separately, per-file.
+            GDAL_CACHEMAX=self.gdal_cachemax_mb,
             VSI_CACHE_SIZE=chunk_size,  # Cache size for current file.
             CPL_VSIL_CURL_CHUNK_SIZE=chunk_size,  # Chunk size for partial downloads
         ):
@@ -424,7 +434,7 @@ class RasterSrcTile(Tile):
         """Creates local output file and returns list of size optimized windows
         to process."""
         LOGGER.debug(f"Create local output file for tile {self.tile_id}")
-        with rasterio.Env(**GDAL_ENV):
+        with rasterio.Env(**GDAL_ENV, GDAL_CACHEMAX=self.gdal_cachemax_mb):
             with rasterio.open(
                 self.get_local_dst_uri(self.default_format),
                 "w",
