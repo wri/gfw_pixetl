@@ -141,6 +141,10 @@ class Globals(EnvSettings):
         "from the old divisor heuristic's 'squared for calc operations' "
         "adjustment -- not yet validated against a live run.",
     )
+    download_workers: PositiveInt = Field(
+        8,
+        description="Maximum number of source files to download concurrently.",
+    )
     memory_admission_enabled: bool = Field(
         True, description="Throttle new raster transforms under cgroup memory pressure."
     )
