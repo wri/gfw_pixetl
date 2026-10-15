@@ -3,8 +3,10 @@ from unittest import mock
 
 from gfw_pixetl.grids import LatLngGrid, grid_factory
 from gfw_pixetl.layers import VectorSrcLayer, layer_factory
+from gfw_pixetl.memory_admission import GIB
 from gfw_pixetl.models.pydantic import LayerModel
 from gfw_pixetl.pipes import VectorPipe
+from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.tiles import VectorSrcTile
 from tests.utils import get_subset_tile_ids
 
@@ -45,3 +47,29 @@ def test_create_tiles_with_data(sample_vector_data, in_process_pipeline):
     assert len(skipped_tiles) == 24  # 25 in subset, minus 1 with data
     assert len(failed_tiles) == 0
     assert len(existing_tiles) == 0
+
+
+def test_rasterize_reservation_is_affine_in_raw_array_size():
+    pipe = VectorPipe(layer)
+    raw_bytes = some_grid.cols * some_grid.rows * 4  # uint32, one band
+
+    expected = int(
+        GLOBALS.vector_rasterize_reservation_base_gib * GIB
+        + raw_bytes * GLOBALS.vector_rasterize_reservation_scale_factor
+    )
+
+    assert pipe._rasterize_reservation_bytes() == expected
+
+
+def test_rasterize_reservation_manual_override(monkeypatch):
+    monkeypatch.setattr(GLOBALS, "vector_rasterize_reservation_gib", 3.0)
+
+    assert VectorPipe(layer)._rasterize_reservation_bytes() == 3 * GIB
+
+
+def test_rasterize_reservation_never_below_floor(monkeypatch):
+    monkeypatch.setattr(GLOBALS, "vector_rasterize_reservation_base_gib", 0.0)
+    monkeypatch.setattr(GLOBALS, "vector_rasterize_reservation_scale_factor", 0.0)
+    monkeypatch.setattr(GLOBALS, "vector_rasterize_reservation_floor_gib", 0.5)
+
+    assert VectorPipe(layer)._rasterize_reservation_bytes() == GIB // 2

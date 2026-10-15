@@ -3,9 +3,15 @@
 The controller limits new tile, window, and statistics work when the
 cgroup's working set (usage minus inactive page cache) plus outstanding
 reservations approaches the configured high watermark. Work resumes below
-a lower watermark to avoid oscillation. Windowed raster reads are the first
-user; the tile-level calls are generic enough for any stage whose per-tile
-memory footprint can spike.
+The controller limits new tile, window, and statistics work when the
+cgroup's working set (usage minus inactive page cache) plus outstanding
+reservations approaches the configured high watermark. Work resumes below
+a lower watermark to avoid oscillation. Originally built for the raster
+transform stage's windowed reads, it is generic enough for any stage whose
+per-tile memory footprint can spike -- the vector rasterize stage (a single
+gdal_rasterize subprocess call per tile) uses the same
+acquire_tile/tile_slot gate without the window-level calls, which are
+raster-specific.
 
 Workers use the ``spawn`` start method, so shared multiprocessing
 primitives are passed explicitly via :class:`AdmissionSharedState` and

@@ -1,7 +1,10 @@
-from typing import Iterator, List, Set, Tuple
+from typing import Iterator, List, Optional, Set, Tuple
+
+import numpy as np
 
 from gfw_pixetl import get_module_logger
 from gfw_pixetl.layers import VectorSrcLayer
+from gfw_pixetl.memory_admission import GIB, MEMORY_ADMISSION, AdmissionSharedState
 from gfw_pixetl.parallelpipe import Pipeline, Stage, stage
 from gfw_pixetl.pipes import Pipe
 from gfw_pixetl.settings.globals import GLOBALS
@@ -25,6 +28,41 @@ class VectorPipe(Pipe):
         LOGGER.debug("Finished Vector Pipe")
         return result
 
+    def _rasterize_reservation_bytes(self) -> int:
+        """Estimate the rasterize stage's per-tile memory reservation.
+
+        Every tile in a single run shares the same grid, so this only needs
+        computing once per pipe, not per tile.
+
+        Real memory does NOT scale anywhere close to proportionally with
+        output pixel count once GDAL_CACHEMAX is capped (see gdal.py):
+        going from a 10/40000 WDPA grid (~30m/pixel, 40000x40000 pixels)
+        to 10/100000 (~10m/pixel, 100000x100000 pixels) is a 6.25x larger
+        raw output array, but real observed memory only grew ~1.5x (~1.92
+        -> ~3.0GiB). gdal_rasterize appears to stream output in bounded
+        blocks rather than materializing the whole array, so real cost is
+        mostly a fixed per-tile floor (GDAL's small cache, the in-memory
+        vector GeoDataFrame, process overhead) with only a modest
+        resolution-dependent term on top -- an affine model, not a
+        multiplier on the raw array size. See
+        vector_rasterize_reservation_base_gib's description for the fit
+        this is drawn from and its caveats.
+        """
+        if GLOBALS.vector_rasterize_reservation_gib is not None:
+            return int(GLOBALS.vector_rasterize_reservation_gib * GIB)
+
+        pixel_count = self.grid.cols * self.grid.rows
+        bytes_per_pixel = np.dtype(self.layer.dst_profile["dtype"]).itemsize
+        band_count = max(self.layer.band_count, 1)
+        raw_bytes = pixel_count * bytes_per_pixel * band_count
+
+        base_bytes = int(GLOBALS.vector_rasterize_reservation_base_gib * GIB)
+        reservation_bytes = base_bytes + int(
+            raw_bytes * GLOBALS.vector_rasterize_reservation_scale_factor
+        )
+        floor_bytes = int(GLOBALS.vector_rasterize_reservation_floor_gib * GIB)
+        return max(reservation_bytes, floor_bytes)
+
     def _build_pipe(self, tiles: List[Tile], workers: int) -> Pipeline:
         """Construct the vector pipeline for a given tile list and worker
         count.
@@ -36,10 +74,28 @@ class VectorPipe(Pipe):
         ``workers`` controls the parallelism of the memory-intensive
         ``rasterize`` stage.
         """
+        # Configure admission before workers spawn. The reservation reflects
+        # this layer's grid and dtype so startup bursts are memory-bounded.
+        MEMORY_ADMISSION.configure(
+            enabled=GLOBALS.memory_admission_enabled,
+            high_watermark=GLOBALS.memory_admission_high_watermark,
+            resume_watermark=GLOBALS.memory_admission_resume_watermark,
+            reservation_bytes=self._rasterize_reservation_bytes(),
+            window_reservation_bytes=int(
+                GLOBALS.memory_admission_window_reservation_gib * GIB
+            ),
+            poll_seconds=GLOBALS.memory_admission_poll_seconds,
+        )
+
+        # Spawned workers do not inherit the configured module singleton, so
+        # pass its shared state explicitly and bind it in each rasterize
+        # worker.
+        admission_state = MEMORY_ADMISSION.snapshot_shared_state()
+
         return (
             tiles
             | self.fetch_tile_data
-            | Stage(self.rasterize).setup(workers=workers)
+            | Stage(self.rasterize, admission_state).setup(workers=workers)
             | self.upload_file
             | self.delete_work_dir
         )
@@ -88,9 +144,27 @@ class VectorPipe(Pipe):
             yield tile
 
     @staticmethod
-    def rasterize(tiles: Iterator[VectorSrcTile]) -> Iterator[VectorSrcTile]:
-        """Convert vector source to raster tiles."""
+    def rasterize(
+        tiles: Iterator[VectorSrcTile],
+        admission_state: Optional[AdmissionSharedState] = None,
+    ) -> Iterator[VectorSrcTile]:
+        """Convert vector source to raster tiles.
+
+        Gated by MEMORY_ADMISSION the same way RasterPipe.transform()
+        is: a spike in cgroup memory (concurrent gdal_rasterize calls at
+        high resolution, say) throttles new admissions here instead of
+        running every configured worker regardless of actual headroom.
+        Unlike transform(), there's no windowed sub-step to commit a
+        reservation early for -- rasterize() is one bounded
+        gdal_rasterize subprocess call per tile, so the whole call holds
+        its reservation and tile_slot() releases it on exit.
+        """
+        # Bind the worker-local controller before any admission-gated work.
+        if admission_state is not None:
+            MEMORY_ADMISSION.bind_shared_state(admission_state)
+
         for tile in tiles:
             if tile.status == "pending":
-                tile.rasterize()
+                with MEMORY_ADMISSION.tile_slot(tile.tile_id):
+                    tile.rasterize()
             yield tile
