@@ -320,8 +320,9 @@ def test_window_worker_reports_unpicklable_errors_with_traceback():
     from gfw_pixetl.tiles.raster_src_tile import _persistent_window_worker
 
     results = queue_module.Queue()
+    commands = queue_module.Queue()
     _persistent_window_worker(
-        results, dill.dumps(_FailingWindowTile()), [Window(0, 0, 1, 1)]
+        results, commands, dill.dumps(_FailingWindowTile()), [Window(0, 0, 1, 1)]
     )
 
     kind, window_index, (exc, child_traceback) = results.get_nowait()

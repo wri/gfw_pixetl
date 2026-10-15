@@ -13,6 +13,7 @@ from gfw_pixetl import get_module_logger
 from gfw_pixetl.decorators import SubprocessKilledError
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import Layer
+from gfw_pixetl.memory_admission import MEMORY_ADMISSION
 from gfw_pixetl.models.enums import DstFormat
 from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.sources import Destination, RasterSource
@@ -210,12 +211,21 @@ class Tile(ABC):
         self.create_gdal_geotiff()
         copy_seconds = perf_counter() - phase_started
 
-        # Compute stats and histogram
+        # Structural metadata is cheap. Stats/histograms require full raster
+        # scans, so only those opt-in paths are memory- and concurrency-gated.
         phase_started = perf_counter()
-        for dst_format in self.local_dst.keys():
-            self.metadata[dst_format] = self.local_dst[dst_format].metadata(
-                self.layer.compute_stats, self.layer.compute_histogram
-            )
+        needs_stats_gate = self.layer.compute_stats or self.layer.compute_histogram
+        if needs_stats_gate:
+            with MEMORY_ADMISSION.stats_slot(self.tile_id):
+                for dst_format in self.local_dst.keys():
+                    self.metadata[dst_format] = self.local_dst[dst_format].metadata(
+                        self.layer.compute_stats, self.layer.compute_histogram
+                    )
+        else:
+            for dst_format in self.local_dst.keys():
+                self.metadata[dst_format] = self.local_dst[dst_format].metadata(
+                    False, False
+                )
         metadata_seconds = perf_counter() - phase_started
 
         LOGGER.info(

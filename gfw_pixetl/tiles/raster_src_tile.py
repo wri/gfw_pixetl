@@ -24,6 +24,7 @@ from gfw_pixetl.decorators import (
 )
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import RasterSrcLayer
+from gfw_pixetl.memory_admission import MEMORY_ADMISSION
 from gfw_pixetl.models.named_tuples import InputBandElement
 from gfw_pixetl.models.types import Bounds
 from gfw_pixetl.settings.gdal import GDAL_ENV
@@ -47,7 +48,7 @@ def _gdal_cache_size(block_byte_size: int, max_blocks: int) -> int:
 
 
 def _persistent_window_worker(
-    result_queue, tile_bytes: bytes, windows: List[Window]
+    result_queue, command_queue, tile_bytes: bytes, windows: List[Window]
 ) -> None:
     """Process every window for one tile in a single spawned interpreter."""
     import dill
@@ -70,6 +71,13 @@ def _persistent_window_worker(
             )
             return
         result_queue.put(("result", window_index, result))
+
+        # The parent admits the next window before allowing us to continue.
+        command = command_queue.get()
+        if command == "stop":
+            return
+        if command != "continue":
+            raise RuntimeError(f"Unknown persistent-worker command: {command!r}")
 
 
 class RasterSrcTile(Tile):
@@ -262,6 +270,7 @@ class RasterSrcTile(Tile):
 
         windows = self.windows()
         if not windows:
+            MEMORY_ADMISSION.commit_tile_reservation()
             return False
 
         LOGGER.info(
@@ -271,13 +280,20 @@ class RasterSrcTile(Tile):
 
         ctx = mp.get_context("spawn")
         result_queue = ctx.Queue()
+        command_queue = ctx.Queue()
         worker = ctx.Process(
             target=_persistent_window_worker,
-            args=(result_queue, dill.dumps(self), windows),
+            args=(result_queue, command_queue, dill.dumps(self), windows),
             name=f"window-worker-{self.tile_id}",
         )
         out_files = []
+        first_window = True
+        window_reservation_held = False
         dispatch_started = perf_counter()
+        # Same for every window of this tile (see _window_reservation_bytes():
+        # it is derived from this tile's dtype/band count/target, none of
+        # which vary window to window), so compute it once.
+        reservation_bytes = self._window_reservation_bytes()
 
         LOGGER.debug(
             "PERF window_worker_start "
@@ -286,8 +302,11 @@ class RasterSrcTile(Tile):
         )
 
         try:
+            MEMORY_ADMISSION.acquire_window(self.tile_id, 0, reservation_bytes)
+            window_reservation_held = True
             worker.start()
-            for _ in windows:
+
+            for received in range(len(windows)):
                 while True:
                     try:
                         kind, window_index, payload = result_queue.get(timeout=1)
@@ -300,6 +319,10 @@ class RasterSrcTile(Tile):
                         )
 
                 window = windows[window_index]
+                if window_reservation_held:
+                    MEMORY_ADMISSION.release_window(reservation_bytes)
+                    window_reservation_held = False
+
                 dispatch_seconds = perf_counter() - dispatch_started
                 LOGGER.debug(
                     "PERF window_dispatch "
@@ -311,6 +334,7 @@ class RasterSrcTile(Tile):
                 dispatch_started = perf_counter()
 
                 if kind == "error":
+                    command_queue.put("stop")
                     exc, child_traceback = payload
                     # Re-raised for transform() to log once; the note carries
                     # the child's traceback, which the unpickled exception
@@ -318,6 +342,20 @@ class RasterSrcTile(Tile):
                     raise with_child_traceback(exc, child_traceback)
 
                 out_files.append(payload)
+                if first_window:
+                    MEMORY_ADMISSION.commit_tile_reservation()
+                    first_window = False
+
+                if received + 1 == len(windows):
+                    command_queue.put("stop")
+                    continue
+
+                # Reuse the tile worker; admission may wait before the next window.
+                MEMORY_ADMISSION.acquire_window(
+                    self.tile_id, window_index + 1, reservation_bytes
+                )
+                window_reservation_held = True
+                command_queue.put("continue")
 
             worker.join(timeout=60)
             if worker.is_alive():
@@ -329,11 +367,16 @@ class RasterSrcTile(Tile):
                     f"Window worker for tile {self.tile_id}", worker.exitcode
                 )
         finally:
+            MEMORY_ADMISSION.commit_tile_reservation()
+            if window_reservation_held:
+                MEMORY_ADMISSION.release_window(reservation_bytes)
             if worker.is_alive():
                 worker.terminate()
                 worker.join(timeout=10)
             result_queue.close()
             result_queue.join_thread()
+            command_queue.close()
+            command_queue.join_thread()
 
         return any(value is not None for value in out_files)
 
@@ -483,6 +526,16 @@ class RasterSrcTile(Tile):
         )
 
         return max_blocks
+
+    def _window_reservation_bytes(self) -> int:
+        """The memory to reserve with MEMORY_ADMISSION for one window of this
+        tile, computed from the same numbers _max_blocks() used -- so admission
+        reserves what a window is actually expected to use, not a single flat
+        size applied identically regardless of dtype, band count, or how many
+        blocks actually fit in the target."""
+        return int(
+            self._max_blocks * self._block_byte_size() * self._window_working_copies()
+        )
 
     def _block_byte_size(self):
         shape = (
