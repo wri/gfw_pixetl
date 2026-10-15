@@ -255,12 +255,10 @@ class Tile(ABC):
                     os.remove(local_file)
 
     def postprocessing(self):
-        """Once we have the final geotiff, all postprocessing steps should be
-        the same no matter the source format and grid type."""
-
+        """Finalize a tile and report coarse copy/statistics timings."""
         total_started = perf_counter()
 
-        # Add superior compression, which only works with GDAL drivers
+        # Add superior compression, which only works with GDAL drivers.
         phase_started = perf_counter()
         self.create_gdal_geotiff()
         copy_seconds = perf_counter() - phase_started

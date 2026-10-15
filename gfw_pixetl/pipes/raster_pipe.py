@@ -19,7 +19,6 @@ class RasterPipe(Pipe):
         Then see in which target grid cell it would fall. Remove
         duplicated grid cells.
         """
-
         tiles: Set[RasterSrcTile] = set()
         for tile_id in self.grid.get_tile_ids():
             tiles.add(self._get_grid_tile(tile_id))
@@ -69,7 +68,6 @@ class RasterPipe(Pipe):
         self, overwrite: bool
     ) -> Tuple[List[Tile], List[Tile], List[Tile], List[Tile]]:
         """Raster Pipe."""
-
         LOGGER.info("Start Raster Pipe")
 
         tiles = self.collect_tiles(overwrite=overwrite)
@@ -97,8 +95,7 @@ class RasterPipe(Pipe):
 
     # We cannot use the @stage decorator here
     # but need to create a Stage instance directly in the pipe.
-    # When using the decorator, number of workers get set during RasterPipe class instantiation
-    # and cannot be changed anymore. The Stage class gives us more flexibility.
+    # Build this stage explicitly because its worker count depends on the tile set.
     @staticmethod
     def transform(
         tiles: Iterator[RasterSrcTile],

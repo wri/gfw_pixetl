@@ -51,7 +51,14 @@ def _gdal_cache_size(block_byte_size: int, max_blocks: int) -> int:
 def _persistent_window_worker(
     result_queue, command_queue, tile_bytes: bytes, windows: List[Window]
 ) -> None:
-    """Process every window for one tile in a single spawned interpreter."""
+    """Process all windows for one tile in one spawned interpreter.
+
+    The tile is serialized with dill by the parent so we do not depend
+    on RasterSrcTile and all of its cached state being stdlib-
+    pickleable. GDAL objects are created only after spawn, and the
+    process exits when the tile is complete so native allocations are
+    reclaimed at the tile boundary.
+    """
     import dill
 
     from gfw_pixetl.logs import configure_worker_logging
@@ -262,7 +269,7 @@ class RasterSrcTile(Tile):
                 width=width,
                 height=height,
                 # Bounded by the same fixed per-window target used for
-                # _max_blocks (see GLOBALS.raster_window_target_mb), not
+                # _max_blocks() (see GLOBALS.raster_window_target_mb), not
                 # available memory divided by worker count -- a warp's
                 # memory need is bounded by the window it's processing,
                 # not by how many other workers happen to exist.
@@ -273,12 +280,21 @@ class RasterSrcTile(Tile):
         return src, vrt
 
     def _process_windows(self) -> bool:
-        """Process windows sequentially in one spawned child per tile."""
+        """Process windows sequentially within this tile worker.
+
+        Tile-level parallelism belongs to the pipeline. Windows run in
+        one spawned child per tile and are gated by shared memory
+        admission.
+        """
         return self._process_windows_sequential()
 
     def _process_windows_sequential(self) -> bool:
-        """Process every window for this tile in one persistent spawned
-        worker."""
+        """Process every window for this tile in one persistent spawned worker.
+
+        The child isolates native GDAL/Rasterio state for the tile
+        lifetime; window admission reserves memory before each window
+        begins.
+        """
         import dill
 
         windows = self.windows()
@@ -305,8 +321,9 @@ class RasterSrcTile(Tile):
         window_reserved = 0
         dispatch_started = perf_counter()
         # Same for every window of this tile (see _window_reservation_bytes():
-        # it is derived from this tile's dtype/band count/target, none of
-        # which vary window to window), so compute it once.
+        # it's derived from this tile's dtype/band count/target, none of
+        # which vary window to window), computed once rather than
+        # recomputed on every acquire/release call.
         reservation_bytes = self._window_reservation_bytes()
 
         LOGGER.debug(
@@ -406,6 +423,9 @@ class RasterSrcTile(Tile):
         self, window: Window, write_to_seperate_files=False
     ) -> Optional[str]:
         """Transform one window in the current (already spawned) process."""
+        # Create and close all GDAL-backed objects in the child process.  The
+        # persistent worker calls this repeatedly, then exits after the tile so
+        # native allocations are still bounded by one tile lifetime.
         child_started = perf_counter()
         setup_started = perf_counter()
         src, vrt = self._src_to_vrt()
@@ -414,7 +434,9 @@ class RasterSrcTile(Tile):
             layer = Layer(
                 input_bands=self.layer.input_bands, calc_string=self.layer.calc
             )
+
             source = Source(vrt=vrt, crs=self.src.crs)
+
             destination = self._window_destination(
                 self.default_format, write_to_seperate_files
             )
@@ -504,7 +526,6 @@ class RasterSrcTile(Tile):
     def _windows(self, dst: DatasetWriter) -> Iterator[Window]:
         """Divides raster source into larger windows which will still fit into
         memory."""
-
         block_count: int = int(sqrt(self._max_blocks))
         x_blocks: int = int(dst.width / dst.block_shapes[0][0])
         y_blocks: int = int(dst.height / dst.block_shapes[0][1])
@@ -519,15 +540,14 @@ class RasterSrcTile(Tile):
                 except rasterio.errors.WindowError as e:
                     e_str = str(e)
                     if "Bounds and transform are inconsistent" in e_str:
-                        # FIXME: This check was introduced recently in rasterio
-                        # Figure out what it means to fail, and fix the window
-                        # generating code in this function
+                        # The generated window should be transform-consistent; log
+                        # enough context to diagnose violations of that invariant.
                         LOGGER.warning(
                             f"Bogus window generated for tile {self.tile_id}! "
                             f"i: {i} j: {j} max_i: {max_i} max_j: {max_j} window: {window}"
                         )
                     elif "Intersection is empty Window" in e_str:
-                        # Seems harmless to skip empty windows we generate
+                        # Empty intersections contain no pixels to process.
                         continue
                     elif "windows do not intersect" in e_str:
                         # Hmm, should this happen? Log for further investigation
@@ -622,7 +642,6 @@ class RasterSrcTile(Tile):
 
     def _reproject_dst_window(self, dst_window: Window) -> Window:
         """Reproject window into same projection as source raster."""
-
         dst_bounds: Bounds = bounds(
             window=dst_window,
             transform=self.dst[self.default_format].transform,
@@ -644,7 +663,6 @@ class RasterSrcTile(Tile):
     ) -> Tuple[rasterio.Affine, float, float]:
         """Compute Affine transformation, width and height for WarpedVRT using
         output CRS and pixel size."""
-
         LOGGER.debug(f"Output Bounds {west, south, east, north}")
         north, west = self.grid.snap_coordinates(north, west)
         south, east = self.grid.snap_coordinates(south, east)

@@ -138,7 +138,7 @@ class Pipe(ABC):
         return max(min(self.tiles_to_process, GLOBALS.process_workers), 1)
 
     def _build_pipe(self, tiles: List[Tile], workers: int) -> Pipeline:
-        """Build the pipeline for a given list of tiles and worker count.
+        """Construct the processing pipeline for *tiles*.
 
         Subclasses override this to configure their memory-intensive
         stage with the supplied worker count.
