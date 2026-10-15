@@ -5,6 +5,7 @@ import sys
 import traceback
 from math import floor, sqrt
 from pathlib import Path
+from time import perf_counter
 from typing import Iterator, List, Optional, Tuple, Union
 
 import numpy as np
@@ -184,18 +185,25 @@ class RasterSrcTile(Tile):
         )
 
     def transform(self) -> bool:
-        """Write input data to output tile."""
+        """Write input data to output tile and report coarse phase timings."""
         LOGGER.debug(f"Transform tile {self.tile_id}")
+        total_started = perf_counter()
+        windows_seconds = 0.0
+        postprocess_seconds = 0.0
 
         try:
+            phase_started = perf_counter()
             has_data: bool = self._process_windows()
+            windows_seconds = perf_counter() - phase_started
 
             # creating gdal-geotiff and computing stats here
             # instead of in a separate stage to assure we don't run out of memory
             # the transform stage uses all available memory for concurrent processes.
             # Having another stage which needs a lot of memory might cause the process to crash
             if has_data:
+                phase_started = perf_counter()
                 self.postprocessing()
+                postprocess_seconds = perf_counter() - phase_started
 
         except SubprocessKilledError as e:
             LOGGER.exception(e)
@@ -206,6 +214,12 @@ class RasterSrcTile(Tile):
             self.status = "failed"
             has_data = True
 
+        LOGGER.info(
+            "PERF tile "
+            f"tile={self.tile_id} windows_s={windows_seconds:.3f} "
+            f"postprocess_s={postprocess_seconds:.3f} "
+            f"total_s={perf_counter() - total_started:.3f} status={self.status}"
+        )
         return has_data
 
     def _src_to_vrt(self) -> Tuple[DatasetReader, WarpedVRT]:
@@ -258,6 +272,13 @@ class RasterSrcTile(Tile):
             name=f"window-worker-{self.tile_id}",
         )
         out_files = []
+        dispatch_started = perf_counter()
+
+        LOGGER.debug(
+            "PERF window_worker_start "
+            f"tile={self.tile_id} window_start=1 window_end={len(windows)} "
+            f"window_count={len(windows)}"
+        )
 
         try:
             worker.start()
@@ -272,6 +293,17 @@ class RasterSrcTile(Tile):
                         raise SubprocessKilledError(
                             f"Persistent window worker exited with code {worker.exitcode}"
                         )
+
+                window = windows[window_index]
+                dispatch_seconds = perf_counter() - dispatch_started
+                LOGGER.debug(
+                    "PERF window_dispatch "
+                    f"tile={self.tile_id} window={window_index + 1}/{len(windows)} "
+                    f"col_off={int(window.col_off)} row_off={int(window.row_off)} "
+                    f"width={int(window.width)} height={int(window.height)} "
+                    f"elapsed_s={dispatch_seconds:.3f}"
+                )
+                dispatch_started = perf_counter()
 
                 if kind == "error":
                     _, ex_value, child_traceback = payload
@@ -306,8 +338,11 @@ class RasterSrcTile(Tile):
     def _transform_window_in_current_process(
         self, window: Window, write_to_seperate_files=False
     ) -> Optional[str]:
-        """Transform one window in the current, already-spawned process."""
+        """Transform one window in the current (already spawned) process."""
+        child_started = perf_counter()
+        setup_started = perf_counter()
         src, vrt = self._src_to_vrt()
+        setup_seconds = perf_counter() - setup_started
         try:
             layer = Layer(
                 input_bands=self.layer.input_bands, calc_string=self.layer.calc
@@ -324,7 +359,18 @@ class RasterSrcTile(Tile):
                 uri=self.local_dst[self.default_format].uri,
                 write_to_separate_files=write_to_seperate_files,
             )
-            return transform(self.tile_id, window, layer, source, destination)
+            transform_started = perf_counter()
+            result = transform(self.tile_id, window, layer, source, destination)
+            transform_seconds = perf_counter() - transform_started
+            LOGGER.debug(
+                "PERF window_child "
+                f"tile={self.tile_id} col_off={int(window.col_off)} "
+                f"row_off={int(window.row_off)} width={int(window.width)} "
+                f"height={int(window.height)} setup_s={setup_seconds:.3f} "
+                f"transform_s={transform_seconds:.3f} "
+                f"total_s={perf_counter() - child_started:.3f}"
+            )
+            return result
         finally:
             vrt.close()
             src.close()
