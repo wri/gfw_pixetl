@@ -197,7 +197,7 @@ def download_sources(source_uris: List[str], work_dir: str) -> List[str]:
             file_path
         ), f"In download_sources. {file_path} does not exist!"
 
-    # with ProcessPoolExecutor(max_workers=GLOBALS.num_processes) as executor:
+    # with ProcessPoolExecutor(max_workers=GLOBALS.process_workers) as executor:
     #     for file_uri, target_dir in file_uris:
     #         executor.submit(download_source_file, (file_uri, target_dir))
 

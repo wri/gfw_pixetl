@@ -67,14 +67,14 @@ class Pipe(ABC):
         ...
 
     @staticmethod
-    @stage(workers=GLOBALS.num_processes)
+    @stage(workers=GLOBALS.process_workers)
     @abstractmethod
     def filter_src_tiles():
         """Override this method when implementing pipes."""
         ...
 
     @staticmethod
-    @stage(workers=GLOBALS.num_processes)
+    @stage(workers=1)
     def filter_subset_tiles(tiles: Iterator[Tile], subset) -> Iterator[Tile]:
         """Apply filter in case user only wants to process a subset.
 
@@ -87,7 +87,7 @@ class Pipe(ABC):
             yield tile
 
     @staticmethod
-    @stage(workers=GLOBALS.num_processes)
+    @stage(workers=GLOBALS.process_workers)
     def filter_target_tiles(tiles: Iterator[Tile], overwrite: bool) -> Iterator[Tile]:
         """Don't process tiles if they already exist in target location, unless
         overwrite is set to True."""
@@ -108,7 +108,7 @@ class Pipe(ABC):
             yield tile
 
     @staticmethod
-    @stage(workers=GLOBALS.num_processes)
+    @stage(workers=GLOBALS.process_workers)
     def upload_file(tiles: Iterator[Tile]) -> Iterator[Tile]:
         """Upload tile to target location."""
         for tile in tiles:
@@ -117,12 +117,16 @@ class Pipe(ABC):
             yield tile
 
     @staticmethod
-    @stage(workers=GLOBALS.num_processes)
+    @stage(workers=GLOBALS.process_workers)
     def delete_work_dir(tiles: Iterator[Tile]) -> Iterator[Tile]:
         """Delete local files."""
         for tile in tiles:
             tile.remove_work_dir()
             yield tile
+
+    def _processing_workers(self) -> int:
+        """Return process capacity for the expensive tile-processing stage."""
+        return max(min(self.tiles_to_process, GLOBALS.process_workers), 1)
 
     def _build_pipe(self, tiles: List[Tile], workers: int) -> Pipeline:
         """Build the pipeline for a given list of tiles and worker count.

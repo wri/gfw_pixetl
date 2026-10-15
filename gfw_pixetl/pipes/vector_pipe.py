@@ -19,7 +19,7 @@ class VectorPipe(Pipe):
         LOGGER.debug("Start Vector Pipe")
         tiles = self.collect_tiles(overwrite=overwrite)
 
-        workers = max(min(self.tiles_to_process, GLOBALS.workers), 1)
+        workers = self._processing_workers()
         result = self._process_pipe(self._build_pipe(tiles, workers))
 
         LOGGER.debug("Finished Vector Pipe")
@@ -65,7 +65,7 @@ class VectorPipe(Pipe):
         return VectorSrcTile(tile_id=tile_id, grid=self.grid, layer=self.layer)
 
     @staticmethod
-    @stage(workers=min(GLOBALS.num_processes, 4))  # Limited to be nice to DB
+    @stage(workers=min(GLOBALS.process_workers, 4))  # Limited to be nice to DB
     def filter_src_tiles(tiles: Iterator[VectorSrcTile]) -> Iterator[VectorSrcTile]:
         """Only include tiles which intersect input vector extent."""
         for tile in tiles:
@@ -74,7 +74,7 @@ class VectorPipe(Pipe):
             yield tile
 
     @staticmethod
-    @stage(workers=min(GLOBALS.num_processes, 4))  # Limited to be nice to DB
+    @stage(workers=min(GLOBALS.process_workers, 4))  # Limited to be nice to DB
     def fetch_tile_data(tiles: Iterator[VectorSrcTile]) -> Iterator[VectorSrcTile]:
         """Download vector data from the database."""
         for tile in tiles:

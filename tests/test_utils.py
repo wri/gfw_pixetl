@@ -13,7 +13,6 @@ from shapely.geometry import MultiPolygon, Polygon
 
 import gfw_pixetl.utils.gdal
 from gfw_pixetl.errors import GDALNoneTypeError
-from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.utils.cwd import set_cwd
 from gfw_pixetl.utils.gdal import create_vrt, run_gdal_subcommand
 from gfw_pixetl.utils.utils import (
@@ -70,21 +69,6 @@ def test_set_cwd():
     assert os.path.join(cwd, new_dir) == os.getcwd()
     os.chdir(cwd)
     os.rmdir(new_dir)
-
-
-def test_set_workers():
-    num_processes = GLOBALS.num_processes
-    GLOBALS.workers = num_processes
-    assert GLOBALS.workers == num_processes
-
-    GLOBALS.workers = num_processes + 1
-    assert GLOBALS.workers == num_processes
-
-    GLOBALS.workers = num_processes - 1
-    if num_processes == 1:
-        assert GLOBALS.workers == 1
-    else:
-        assert GLOBALS.workers == num_processes - 1
 
 
 def test_create_vrt():
