@@ -93,6 +93,43 @@ class Globals(EnvSettings):
     workers: PositiveInt = Field(
         cpu_count(), description="Number of workers to use to execute job."
     )
+    memory_admission_enabled: bool = Field(
+        True, description="Throttle new raster transforms under cgroup memory pressure."
+    )
+    memory_admission_high_watermark: float = Field(
+        0.80,
+        description="Stop admitting new transforms/windows at this memory fraction.",
+    )
+    memory_admission_resume_watermark: float = Field(
+        0.75, description="Resume transform admission below this memory fraction."
+    )
+    memory_admission_reservation_gib: float = Field(
+        4.0,
+        description="Temporary memory reservation for each newly admitted transform.",
+    )
+    memory_admission_window_reservation_gib: float = Field(
+        4.0,
+        description="Memory reserved atomically before dispatching each raster window.",
+    )
+    raster_stats_reservation_gib: float = Field(
+        12.0,
+        description="Memory reserved atomically for one concurrent GDAL "
+        "stats/histogram scan (see MemoryAdmissionController.stats_slot()). "
+        "Concurrency of stats scans is bounded by this reservation against "
+        "real memory headroom, not by a fixed scan count. Derived from a "
+        "run with up to 32 concurrent scans: cgroup memory climbed from "
+        "~274GiB to ~546GiB as concurrently active scans rose from roughly "
+        "1 to 32, a linear fit giving ~8-10GiB marginal memory per "
+        "concurrently active scan (depending on which portion of the ramp "
+        "is fit); 12GiB carries some margin above that range. One "
+        "dataset's data (RADD alerts, uint16, 10/100000 grid) blended with "
+        "other concurrent transform activity in the same run, not an "
+        "isolated measurement -- a reasonable starting point, not a "
+        "validated number for every dataset/dtype.",
+    )
+    memory_admission_poll_seconds: float = Field(
+        1.0, description="Polling interval while memory admission is throttled."
+    )
 
     ########################
     # PostgreSQL authentication
