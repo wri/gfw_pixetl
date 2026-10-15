@@ -29,14 +29,15 @@ class VectorPipe(Pipe):
         """Construct the vector pipeline for a given tile list and worker
         count.
 
+        ``tiles`` have already been classified by ``collect_tiles()``. Filtering
+        must not be repeated here because source filtering performs database I/O
+        and tile status has already been decided.
+
         ``workers`` controls the parallelism of the memory-intensive
         ``rasterize`` stage.
         """
         return (
             tiles
-            | self.filter_subset_tiles(self.subset)
-            | self.filter_src_tiles
-            | self.filter_target_tiles(overwrite=False)
             | self.fetch_tile_data
             | Stage(self.rasterize).setup(workers=workers)
             | self.upload_file
