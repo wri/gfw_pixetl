@@ -2,7 +2,9 @@
 
 import json
 import os
+import signal
 import sys
+from logging import getLogger
 from typing import List, Optional, Tuple
 
 import click
@@ -16,6 +18,8 @@ from gfw_pixetl.pipes import Pipe, pipe_factory
 from gfw_pixetl.settings.gdal import (  # noqa: F401, import vars to assure they are initialize right in the beginning
     GDAL_ENV,
 )
+from gfw_pixetl.telemetry import ReporterConfig, emit_telemetry_metadata
+from gfw_pixetl.telemetry_runner import ReporterManager
 from gfw_pixetl.tiles import Tile
 from gfw_pixetl.utils.cwd import remove_work_directory, set_cwd
 
@@ -46,6 +50,8 @@ def cli(
     layer_json: str,
 ):
     LOGGER = get_module_logger(__name__)
+
+    emit_telemetry_metadata(dataset, version)
 
     layer_dict = json.loads(layer_json)
     layer_dict.update({"dataset": dataset, "version": version})
@@ -137,9 +143,39 @@ def pixetl(
 
 
 def main() -> None:
-    """Run the CLI with structured stdout logging configured."""
+    """Run the CLI with resource telemetry for the lifetime of the process."""
     setup_logging("INFO")
-    cli()
+    LOGGER = get_module_logger(__name__)
+
+    cfg = ReporterConfig(
+        interval=4.0,
+        workdir=".",
+        emit_emf=True,
+        namespace="Pixetl/Batch",
+    )
+    reporter = ReporterManager(cfg, logger=LOGGER)
+
+    previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum, frame):
+        LOGGER.warning("pixetl received SIGTERM; beginning graceful shutdown")
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        reporter.start(os.getpid())
+        cli()
+    finally:
+        reporter.stop()
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
+
+        for handler in getLogger().handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
