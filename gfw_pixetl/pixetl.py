@@ -10,6 +10,7 @@ import click
 from gfw_pixetl import get_module_logger
 from gfw_pixetl.layers import Layer, layer_factory
 from gfw_pixetl.logo import logo
+from gfw_pixetl.logs import setup_logging
 from gfw_pixetl.models.pydantic import LayerModel
 from gfw_pixetl.pipes import Pipe, pipe_factory
 from gfw_pixetl.settings.gdal import (  # noqa: F401, import vars to assure they are initialize right in the beginning
@@ -17,8 +18,6 @@ from gfw_pixetl.settings.gdal import (  # noqa: F401, import vars to assure they
 )
 from gfw_pixetl.tiles import Tile
 from gfw_pixetl.utils.cwd import remove_work_directory, set_cwd
-
-LOGGER = get_module_logger(__name__)
 
 
 @click.command()
@@ -46,6 +45,8 @@ def cli(
     overwrite: bool,
     layer_json: str,
 ):
+    LOGGER = get_module_logger(__name__)
+
     layer_dict = json.loads(layer_json)
     layer_dict.update({"dataset": dataset, "version": version})
     layer_def = LayerModel.parse_obj(layer_dict)
@@ -93,6 +94,8 @@ def pixetl(
     subset: Optional[List[str]] = None,
     overwrite: bool = False,
 ) -> Tuple[List[Tile], List[Tile], List[Tile], List[Tile]]:
+    LOGGER = get_module_logger(__name__)
+
     click.echo(logo)
 
     LOGGER.info(
@@ -133,5 +136,11 @@ def pixetl(
         raise
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Run the CLI with structured stdout logging configured."""
+    setup_logging("INFO")
     cli()
+
+
+if __name__ == "__main__":
+    main()
