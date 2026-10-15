@@ -17,7 +17,6 @@ services:
       - PGDATABASE=_test
       - AWS_DEFAULT_PROFILE=gfw-dev
       - GOOGLE_APPLICATION_CREDENTIALS=/root/.gcs/private_key.json
-      - DIVISOR=1
       - MAX_MEM=4000
       - CORES=2
 #      - GCS_KEY_SECRET_ARN=gcs/gfw-gee-export
