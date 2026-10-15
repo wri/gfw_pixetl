@@ -178,6 +178,15 @@ class Globals(EnvSettings):
     memory_admission_poll_seconds: float = Field(
         1.0, description="Polling interval while memory admission is throttled."
     )
+    db_fetch_workers: PositiveInt = Field(
+        8,
+        description="Maximum number of concurrent worker processes allowed to "
+        "query the source database at once (vector pipe's filter_src_tiles "
+        "and fetch_tile_data stages). This is a budget for the *source* "
+        "database's capacity, not the pixETL host's CPU, so it is "
+        "intentionally decoupled from process_workers and should be "
+        "tuned to what the database can sustain.",
+    )
     db_pool_size: PositiveInt = Field(
         2,
         description="Number of pooled connections each DB worker *process* "
