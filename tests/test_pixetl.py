@@ -42,3 +42,14 @@ def test_pixetl():
     assert cwd == os.getcwd()
 
     os.chdir(cwd)
+
+
+def test_console_script_runs_main():
+    from pathlib import Path
+
+    import tomllib
+
+    with (Path(__file__).parents[1] / "pyproject.toml").open("rb") as src:
+        pyproject = tomllib.load(src)
+
+    assert pyproject["project"]["scripts"]["pixetl"] == "gfw_pixetl.pixetl:main"
