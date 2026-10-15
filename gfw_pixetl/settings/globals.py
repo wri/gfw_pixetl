@@ -28,6 +28,17 @@ def available_cpu_count() -> int:
     return max(os.cpu_count() or 1, 1)
 
 
+def default_process_worker_count() -> int:
+    """Return the default worker count for CPU-heavy processing.
+
+    PixETL processes are heavyweight (Python + GDAL) and do not benefit
+    from one process per SMT/logical CPU. Keep the execution ceiling at
+    half the available logical CPU count; PROCESS_WORKERS can still
+    override it.
+    """
+    return max(available_cpu_count() // 2, 1)
+
+
 class Secret:
     """Holds a string value that should not be revealed in tracebacks etc.
 
@@ -57,8 +68,10 @@ class Globals(EnvSettings):
     # Resource management
     ######################
     process_workers: PositiveInt = Field(
-        available_cpu_count(),
-        description="Maximum number of local CPU worker processes.",
+        default_process_worker_count(),
+        description="Maximum number of local CPU-heavy worker processes. "
+        "Defaults to half the available logical CPUs to avoid oversubscribing "
+        "Python/GDAL workers on SMT-enabled hosts.",
     )
     max_mem: PositiveInt = Field(
         psutil.virtual_memory()[1] / 1000000,
@@ -172,7 +185,7 @@ class Globals(EnvSettings):
         description="Memory reserved atomically before dispatching each raster window.",
     )
     raster_stats_reservation_gib: float = Field(
-        12.0,
+        6.0,
         description="Memory reserved atomically for one concurrent GDAL "
         "stats/histogram scan (see MemoryAdmissionController.stats_slot()). "
         "Concurrency of stats scans is bounded by this reservation against "
@@ -181,7 +194,9 @@ class Globals(EnvSettings):
         "~274GiB to ~546GiB as concurrently active scans rose from roughly "
         "1 to 32, a linear fit giving ~8-10GiB marginal memory per "
         "concurrently active scan (depending on which portion of the ramp "
-        "is fit); 12GiB carries some margin above that range. One "
+        "is fit). The default of 6GiB is deliberately below that measured "
+        "range, trading margin for scan concurrency; it was halved from an "
+        "earlier 12GiB, which carried margin above the range. One "
         "dataset's data (RADD alerts, uint16, 10/100000 grid) blended with "
         "other concurrent transform activity in the same run, not an "
         "isolated measurement -- a reasonable starting point, not a "
