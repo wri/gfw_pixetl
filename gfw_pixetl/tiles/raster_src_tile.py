@@ -306,13 +306,7 @@ class RasterSrcTile(Tile):
                 dispatch_started = perf_counter()
 
                 if kind == "error":
-                    _, ex_value, child_traceback = payload
-                    LOGGER.error(
-                        "Persistent window worker failed for tile %s window %s:\n%s",
-                        self.tile_id,
-                        window_index,
-                        child_traceback,
-                    )
+                    _, ex_value, _ = payload
                     raise ex_value
 
                 out_files.append(payload)
