@@ -157,14 +157,18 @@ class Tile(ABC):
         self.status = "pending"
         self.metadata: Dict[str, Dict] = dict()
 
-        # Per-tile-type override for GDAL_CACHEMAX, in MB, used by the
-        # geotiff-copy step and by subclasses' own GDAL calls. None is only
-        # a neutral placeholder: subclasses set their own value. Leaving it
-        # at None would mean GDAL falls back to 5% of host RAM *per
-        # process*, whose aggregate ceiling scales with the number of
-        # concurrent processes rather than with the memory the instance
-        # actually has to give out. See just_copy_geotiff() and
-        # create_gdal_geotiff() for where this is applied.
+        # Per-tile-type override for the geotiff-copy step's (and, for
+        # raster, the window-read/warp step's) GDAL_CACHEMAX, in MB.
+        # None here is just a neutral placeholder -- both subclasses set
+        # their own value (see RasterSrcTile.__init__ and
+        # VectorSrcTile.__init__). Leaving either one at None would mean
+        # GDAL falls back to its own default of 5% of host RAM *per
+        # process*, which is exactly the failure shape both pipelines
+        # actually hit under real concurrency: with N processes running
+        # at once, that default's aggregate ceiling scales with N and
+        # with host RAM, not with how much memory the instance actually
+        # has to give out. See just_copy_geotiff()/create_gdal_geotiff()
+        # for where this is actually applied.
         self.gdal_cachemax_mb: Optional[int] = None
 
     def remove_work_dir(self):

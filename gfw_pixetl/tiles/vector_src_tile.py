@@ -19,7 +19,7 @@ from gfw_pixetl.layers import VectorSrcLayer
 from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.sources import VectorSource
 from gfw_pixetl.tiles import Tile
-from gfw_pixetl.utils.gdal import run_gdal_subcommand
+from gfw_pixetl.utils.gdal import get_gdal_env, run_gdal_subcommand
 
 logger = get_module_logger(__name__)
 
@@ -103,6 +103,9 @@ class VectorSrcTile(Tile):
     def __init__(self, tile_id: str, grid: Grid, layer: VectorSrcLayer) -> None:
         super().__init__(tile_id, grid, layer)
         self.src: VectorSource = layer.src
+        # Vector rasterization is write-oriented and gains little from a large
+        # GDAL cache, so bound each concurrent operation's cache explicitly.
+        self.gdal_cachemax_mb: int = 512
 
     def intersect_filter(self) -> TextClause:
         return text(f"""ST_Intersects(
@@ -256,7 +259,16 @@ class VectorSrcTile(Tile):
         ]
 
         try:
-            run_gdal_subcommand(cmd)
+            # Small, fixed cache for this subprocess specifically -- see
+            # Tile.gdal_cachemax_mb; a string here is fine (unlike
+            # just_copy_geotiff's rasterio.Env call), since this dict
+            # feeds a subprocess's OS environment, which is str-only
+            # anyway.
+            gdal_rasterize_env = {
+                **get_gdal_env(),
+                "GDAL_CACHEMAX": str(self.gdal_cachemax_mb),
+            }
+            run_gdal_subcommand(cmd, env=gdal_rasterize_env)
         except GDALError:
             logger.error(f"Could not rasterize tile {self.tile_id}")
             raise
