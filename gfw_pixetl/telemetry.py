@@ -378,19 +378,38 @@ class ResourceReporter:
         }
         print(json.dumps(emf, allow_nan=False), flush=True)
 
+    def _sample(self) -> None:
+        snap = self._collect_snapshot()
+        self._log_human(snap)
+        if self.cfg.emit_emf:
+            self._log_emf(snap)
+
     def _run(self) -> None:
+        """Sample until stopped.
+
+        A failed sample is logged and skipped rather than ending the
+        loop, so one odd psutil or serialisation error does not silently
+        stop telemetry for the rest of the run. The full traceback is
+        logged for the first failure in a row; repeats are summarised.
+        """
         interval = self.cfg.interval
         next_tick = time.monotonic()
-        try:
-            while not self._stop.is_set():
-                snap = self._collect_snapshot()
-                self._log_human(snap)
-                if self.cfg.emit_emf:
-                    self._log_emf(snap)
-                next_tick += interval
-                self._stop.wait(timeout=max(0.1, next_tick - time.monotonic()))
-        except Exception:
-            self.log.exception("Resource reporter failed")
+        consecutive_failures = 0
+        while not self._stop.is_set():
+            try:
+                self._sample()
+                consecutive_failures = 0
+            except Exception:
+                consecutive_failures += 1
+                if consecutive_failures == 1:
+                    self.log.exception("Resource reporter sample failed")
+                elif consecutive_failures % 100 == 0:
+                    self.log.warning(
+                        "Resource reporter sample failed %d times in a row",
+                        consecutive_failures,
+                    )
+            next_tick += interval
+            self._stop.wait(timeout=max(0.1, next_tick - time.monotonic()))
 
 
 def telemetry_worker(parent_pid: int, cfg_dict: Dict) -> None:

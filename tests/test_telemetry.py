@@ -349,3 +349,22 @@ def test_resource_reporter_does_not_install_signal_handlers(monkeypatch):
     reporter.stop()
 
     signal_mock.assert_not_called()
+
+
+def test_reporter_keeps_sampling_after_a_failed_sample():
+    log = mock.Mock()
+    reporter = ResourceReporter(log, ReporterConfig(interval=0.01), os.getpid())
+    calls = []
+
+    def flaky_sample():
+        calls.append(None)
+        if len(calls) <= 2:
+            raise ValueError("Out of range float values are not JSON compliant")
+        if len(calls) >= 4:
+            reporter._stop.set()
+
+    reporter._sample = flaky_sample  # type: ignore[method-assign]
+    reporter._run()
+
+    assert len(calls) >= 4
+    log.exception.assert_called_once()
