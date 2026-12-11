@@ -44,6 +44,22 @@ def test_pixetl():
     os.chdir(cwd)
 
 
+
+def test_pixetl_removes_work_directory_on_system_exit():
+    cwd = os.getcwd()
+
+    with mock.patch.object(RasterPipe, "create_tiles", side_effect=SystemExit(143)):
+        try:
+            pixetl(RASTER_LAYER_DEF, subset=SUBSET, overwrite=True)
+        except SystemExit as exc:
+            assert exc.code == 143
+        else:
+            raise AssertionError("SystemExit should propagate")
+
+    assert os.getcwd() == cwd
+    work_dirs = [d for d in os.listdir(cwd) if len(d) == 36 and d.count("-") == 4]
+    assert work_dirs == []
+
 class _FakeReporterManager:
     instances = []
 

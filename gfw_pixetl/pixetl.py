@@ -132,14 +132,17 @@ def pixetl(
         tiles, skipped_tiles, failed_tiles, existing_tiles = pipe.create_tiles(
             overwrite
         )
-        remove_work_directory(old_cwd, cwd)
 
         return tiles, skipped_tiles, failed_tiles, existing_tiles
 
     except Exception as e:
-        remove_work_directory(old_cwd, cwd)
         LOGGER.exception(e)
         raise
+
+    finally:
+        # Also runs on SystemExit, which is how main() turns a SIGTERM
+        # from Batch into an orderly exit.
+        remove_work_directory(old_cwd, cwd)
 
 
 def main() -> None:
