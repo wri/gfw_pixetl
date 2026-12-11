@@ -187,7 +187,7 @@ class RasterSrcTile(Tile):
 
         try:
             phase_started = perf_counter()
-            has_data: bool = self._process_windows()
+            has_data: bool = self._process_windows_with_kill_retries()
             windows_seconds = perf_counter() - phase_started
 
             # creating gdal-geotiff and computing stats here
@@ -215,6 +215,27 @@ class RasterSrcTile(Tile):
             f"total_s={perf_counter() - total_started:.3f} status={self.status}"
         )
         return has_data
+
+    def _process_windows_with_kill_retries(self) -> bool:
+        """Run _process_windows(), rerunning the tile if its window worker is
+        killed by a signal (see GLOBALS.raster_tile_kill_retries).
+
+        Outputs are recreated by windows() on every attempt, so a rerun
+        starts from a clean slate.
+        """
+        attempts = GLOBALS.raster_tile_kill_retries + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._process_windows()
+            except SubprocessKilledError as e:
+                if attempt == attempts:
+                    raise
+                LOGGER.warning(
+                    f"{e}; rerunning tile {self.tile_id} "
+                    f"(attempt {attempt + 1} of {attempts}) once memory "
+                    "admission allows"
+                )
+        raise AssertionError("unreachable")
 
     def _src_to_vrt(self) -> Tuple[DatasetReader, WarpedVRT]:
         chunk_size = _gdal_cache_size(self._block_byte_size(), self._max_blocks)

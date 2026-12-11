@@ -3,6 +3,7 @@ from copy import deepcopy
 from math import isclose
 
 import numpy as np
+import pytest
 import rasterio
 from rasterio.enums import ColorInterp
 
@@ -356,10 +357,9 @@ def test_window_worker_reports_unpicklable_errors_with_traceback():
     import queue as queue_module
 
     import dill
-
-    from gfw_pixetl.decorators import WorkerProcessError
     from rasterio.windows import Window
 
+    from gfw_pixetl.decorators import WorkerProcessError
     from gfw_pixetl.tiles.raster_src_tile import _persistent_window_worker
 
     results = queue_module.Queue()
@@ -373,3 +373,25 @@ def test_window_worker_reports_unpicklable_errors_with_traceback():
     assert isinstance(exc, WorkerProcessError)
     assert "window exploded" in str(exc)
     assert "_transform_window_in_current_process" in child_traceback
+
+
+def test_tile_is_rerun_when_window_worker_is_killed(LAYER, monkeypatch):
+    from gfw_pixetl.decorators import SubprocessKilledError
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    outcomes = [SubprocessKilledError("killed by SIGKILL"), True]
+
+    def fake_process_windows():
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(tile, "_process_windows", fake_process_windows)
+    monkeypatch.setattr(GLOBALS, "raster_tile_kill_retries", 1)
+    assert tile._process_windows_with_kill_retries() is True
+
+    outcomes[:] = [SubprocessKilledError("killed by SIGKILL")] * 2
+    with pytest.raises(SubprocessKilledError):
+        tile._process_windows_with_kill_retries()

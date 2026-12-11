@@ -81,6 +81,18 @@ class Globals(EnvSettings):
         "512MB, scaled up modestly since raster windows are read, not "
         "burned-and-copied), not yet validated against a live run.",
     )
+    raster_tile_kill_retries: int = Field(
+        2,
+        ge=0,
+        description="How many times to rerun a raster tile whose window "
+        "worker was killed by a signal (in practice the OOM killer). Memory "
+        "admission reserves an estimate per window, but the window worker's "
+        "GDAL block cache (up to raster_gdal_cachemax_mb) grows after the "
+        "tile's startup reservation is released, so admission can "
+        "over-commit. With the pipeline-wide OOM retry removed, this is the "
+        "safety net: the rerun starts from scratch and waits for admission "
+        "like any other window. 0 disables it.",
+    )
     raster_gdal_cachemax_mb: PositiveInt = Field(
         4096,
         description="Per-process bound for GDAL_CACHEMAX (the general GDAL "
