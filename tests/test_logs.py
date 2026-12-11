@@ -1,5 +1,8 @@
 import json
 import logging
+from unittest import mock
+
+from click.testing import CliRunner
 
 from gfw_pixetl.logs import configure_worker_logging, setup_logging
 
@@ -41,3 +44,38 @@ def test_setup_logging_quiets_expected_rasterio_errors():
     setup_logging()
 
     assert logging.getLogger("rasterio._env").level == logging.WARNING
+
+
+def test_setup_logging_quiets_noisy_third_party_loggers():
+    setup_logging()
+
+    for name in ("boto3", "botocore", "s3transfer", "urllib3", "fiona", "google"):
+        assert logging.getLogger(name).level == logging.WARNING
+
+
+def test_pixetl_modules_log_debug_outside_production(monkeypatch):
+    import gfw_pixetl.logs as logs
+
+    monkeypatch.setattr(logs, "ENV", "staging")
+    setup_logging("INFO")
+    assert logging.getLogger("gfw_pixetl.tiles").getEffectiveLevel() == logging.DEBUG
+    assert logging.getLogger("boto3").getEffectiveLevel() == logging.WARNING
+
+    monkeypatch.setattr(logs, "ENV", "production")
+    setup_logging("INFO")
+    assert logging.getLogger("gfw_pixetl.tiles").getEffectiveLevel() == logging.INFO
+
+
+def test_pixetl_prep_configures_logging(monkeypatch):
+    import gfw_pixetl.pixetl_prep as prep
+
+    setup = mock.Mock()
+    monkeypatch.setattr(prep, "setup_logging", setup)
+    monkeypatch.setattr(prep, "create_geojsons", mock.Mock())
+
+    result = CliRunner().invoke(
+        prep.cli, ["s3://bucket/key", "--dataset", "d", "--version", "v1"]
+    )
+
+    assert result.exit_code == 0, result.output
+    setup.assert_called_once()

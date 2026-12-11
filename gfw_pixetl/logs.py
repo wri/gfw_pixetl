@@ -4,6 +4,18 @@ import os
 import sys
 from typing import Union
 
+from gfw_pixetl import ENV
+
+QUIET_LOGGERS = (
+    "boto3",
+    "botocore",
+    "fiona",
+    "google",
+    "rasterio._env",
+    "s3transfer",
+    "urllib3",
+)
+
 
 class JsonOrTextFormatter(logging.Formatter):
     """CloudWatch-friendly JSON in containers, readable text when requested."""
@@ -60,9 +72,16 @@ def setup_logging(level: Union[str, int] = "INFO") -> logging.StreamHandler:
     root.addHandler(stream)
     root.setLevel(level)
 
-    logging.getLogger("botocore").setLevel(logging.WARNING)
-    logging.getLogger("urllib3").setLevel(logging.WARNING)
-    logging.getLogger("rasterio._env").setLevel(logging.WARNING)
+    # As before structured logging, pixetl's own modules log at DEBUG
+    # outside production. Third-party libraries stay at the root level.
+    logging.getLogger("gfw_pixetl").setLevel(
+        logging.NOTSET if ENV == "production" else logging.DEBUG
+    )
+
+    # Libraries whose INFO output is per-request noise now that their
+    # records reach stdout through the root logger.
+    for name in QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     return stream
 

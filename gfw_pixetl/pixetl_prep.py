@@ -3,6 +3,7 @@ from urllib.parse import urlparse
 
 import click
 
+from gfw_pixetl.logs import setup_logging
 from gfw_pixetl.sources import RasterSource
 from gfw_pixetl.utils import get_bucket, upload_geometries
 from gfw_pixetl.utils.aws import get_aws_files
@@ -83,6 +84,7 @@ def cli(
 
     URLS: Comma-separated paths to cloud resources. Must use `s3://` or `gs://` protocol.
     """
+    setup_logging("INFO")
 
     resources: List[Tuple[str, str, str]] = list()
 
