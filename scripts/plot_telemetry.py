@@ -42,6 +42,9 @@ from typing import (
 )
 
 TELEMETRY_EVENT = "pixetl.telemetry"
+TELEMETRY_METADATA_EVENT = "pixetl.telemetry.metadata"
+# Run identity fields from the one-off metadata record, copied onto samples.
+METADATA_FIELDS = ("JobId", "Attempt", "PixETLVersion", "Dataset", "DatasetVersion")
 SUPPORTED_SCHEMA_VERSIONS = {1}
 BYTES_PER_GIB = 1024**3
 
@@ -139,13 +142,28 @@ def _timestamp_ms(record: Mapping[str, Any]) -> Optional[int]:
 
 
 def parse_telemetry_lines(lines: Iterable[str]) -> Tuple[List[TelemetrySample], int]:
-    """Return telemetry samples and count of unsupported telemetry records."""
+    """Return telemetry samples and count of unsupported telemetry records.
+
+    Run identity (dataset, versions) is emitted once, in a separate
+    ``pixetl.telemetry.metadata`` record, not on every sample. Its fields
+    are copied onto each sample (without overriding a sample's own
+    values) so the summary can show them.
+    """
     samples: List[TelemetrySample] = []
     unsupported = 0
+    metadata: Dict[str, Any] = {}
 
     for line in lines:
         record = _parse_json_object(line)
-        if not record or record.get("event") != TELEMETRY_EVENT:
+        if not record:
+            continue
+        if record.get("event") == TELEMETRY_METADATA_EVENT:
+            if record.get("schema_version") in SUPPORTED_SCHEMA_VERSIONS:
+                for key in METADATA_FIELDS:
+                    if record.get(key) is not None:
+                        metadata.setdefault(key, record[key])
+            continue
+        if record.get("event") != TELEMETRY_EVENT:
             continue
 
         version = record.get("schema_version")
@@ -159,6 +177,13 @@ def parse_telemetry_lines(lines: Iterable[str]) -> Tuple[List[TelemetrySample], 
 
         samples.append(TelemetrySample(timestamp_ms=timestamp_ms, values=record))
 
+    if metadata:
+        samples = [
+            TelemetrySample(
+                timestamp_ms=sample.timestamp_ms, values={**metadata, **sample.values}
+            )
+            for sample in samples
+        ]
     samples.sort(key=lambda sample: sample.timestamp_ms)
     return samples, unsupported
 
