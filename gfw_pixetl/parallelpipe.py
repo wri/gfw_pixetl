@@ -27,6 +27,7 @@ This version adds two things:
    react accordingly (typically: retry with fewer workers).
 """
 
+import logging
 import multiprocessing as mp
 import os
 import sys
@@ -52,8 +53,14 @@ _MP_CONTEXT = mp.get_context("spawn")
 # ---------------------------------------------------------------------------
 
 
-def _log_unsafe_fork(kind, target):
-    """Log live non-current thread stacks immediately before a fork."""
+def _log_live_threads(kind, target):
+    """Log other live threads when a worker is started (DEBUG diagnostics).
+
+    Workers are spawned, so these threads are not copied into them; the
+    record only helps explain unexpected threads in the parent.
+    """
+    if not LOGGER.isEnabledFor(logging.DEBUG):
+        return
     threads = threading.enumerate()
     if len(threads) <= 1:
         return
@@ -81,8 +88,8 @@ def _log_unsafe_fork(kind, target):
             }
         )
 
-    LOGGER.warning(
-        "Unsafe multiprocessing fork: kind=%s target=%s pid=%d "
+    LOGGER.debug(
+        "Live threads at worker start: kind=%s target=%s pid=%d "
         "current_thread=%s non_current_threads=%r",
         kind,
         target,
@@ -334,7 +341,7 @@ class Stage(object):
 
     def _start(self):
         for p in self.processes:
-            _log_unsafe_fork("parallelpipe", p.name)
+            _log_live_threads("parallelpipe", p.name)
             p.start()
 
     def _join(self):
@@ -388,9 +395,11 @@ class Pipeline(list):
         # Wire inter-stage queues
         # ------------------------------------------------------------------ #
         tt = None
+        queues = []
         for i, tf in enumerate(self[:-1]):
             tt = self[i + 1]
             q = _MP_CONTEXT.Queue(tf.qsize)
+            queues.append(q)
             tf.set_out(q, tt.workers)
             tt.set_in(q, tf.workers)
 
@@ -400,6 +409,7 @@ class Pipeline(list):
         # Final output queue (feeds the main thread)
         out_q = _MP_CONTEXT.Queue(tt.qsize)
         err_q = _MP_CONTEXT.Queue()
+        queues.extend([out_q, err_q])
         tt.set_out(out_q, 1)
 
         # Total number of EXIT tokens we expect on err_q:
@@ -452,6 +462,14 @@ class Pipeline(list):
         # Join all worker processes
         for stg in self:
             stg._join()
+
+        # Only the watchdogs put from this process (EXIT sentinels and OOM
+        # events, a few bytes each), so flushing their feeder threads cannot
+        # block on a full pipe. Closing here stops those threads outliving
+        # the pipeline.
+        for q in queues:
+            q.close()
+            q.join_thread()
 
         # ------------------------------------------------------------------ #
         # Separate OOM events from regular exceptions
