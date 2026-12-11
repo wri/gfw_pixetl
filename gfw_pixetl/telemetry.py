@@ -1,7 +1,9 @@
+import argparse
 import json
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -391,8 +393,13 @@ class ResourceReporter:
             self.log.exception("Resource reporter failed")
 
 
-def telemetry_worker(stop_evt, parent_pid: int, cfg_dict: Dict) -> None:
-    """Entry point for the dedicated telemetry process."""
+def telemetry_worker(parent_pid: int, cfg_dict: Dict) -> None:
+    """Entry point for the dedicated telemetry process.
+
+    Runs until SIGTERM/SIGINT or until the pixetl parent goes away. The
+    parent check uses ``os.getppid()`` rather than ``psutil.pid_exists``
+    because an exited-but-unreaped (zombie) parent still "exists".
+    """
     configure_worker_logging("INFO")
     log = get_module_logger("pixetl.telemetry.proc")
 
@@ -425,8 +432,8 @@ def telemetry_worker(stop_evt, parent_pid: int, cfg_dict: Dict) -> None:
 
     reporter.start()
     try:
-        while not (stop_evt.is_set() or local_stop.is_set()):
-            if not psutil.pid_exists(parent_pid):
+        while not local_stop.is_set():
+            if os.getppid() != parent_pid:
                 log.warning(
                     "pixetl parent process %s exited; telemetry stopping", parent_pid
                 )
@@ -441,3 +448,19 @@ def telemetry_worker(stop_evt, parent_pid: int, cfg_dict: Dict) -> None:
             except Exception:
                 pass
         log.info("Telemetry process exiting")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """``python -m gfw_pixetl.telemetry --parent-pid PID --config JSON``."""
+    parser = argparse.ArgumentParser(description="pixetl resource telemetry")
+    parser.add_argument("--parent-pid", type=int, required=True)
+    parser.add_argument(
+        "--config", default="{}", help="ReporterConfig fields as a JSON object"
+    )
+    args = parser.parse_args(argv)
+    telemetry_worker(args.parent_pid, json.loads(args.config))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
