@@ -9,6 +9,7 @@ services:
     volumes:
       - ./gfw_pixetl:/usr/local/app/gfw_pixetl:ro
       - ./tests:/usr/local/app/tests
+      - ./scripts:/usr/local/app/scripts:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - ENV=test
