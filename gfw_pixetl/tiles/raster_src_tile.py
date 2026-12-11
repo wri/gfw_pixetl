@@ -280,7 +280,8 @@ class RasterSrcTile(Tile):
         )
         out_files = []
         first_window = True
-        window_reservation_held = False
+        # Bytes this process currently has reserved for the executing window.
+        window_reserved = 0
         dispatch_started = perf_counter()
         # Same for every window of this tile (see _window_reservation_bytes():
         # it is derived from this tile's dtype/band count/target, none of
@@ -294,8 +295,16 @@ class RasterSrcTile(Tile):
         )
 
         try:
-            MEMORY_ADMISSION.acquire_window(self.tile_id, 0, reservation_bytes)
-            window_reservation_held = True
+            # The tile's startup reservation stays held until window 0 has
+            # finished, so let it cover window 0 and only reserve any excess.
+            # Asking for a full window reservation on top of it is a
+            # hold-and-wait: once startup reservations fill the headroom,
+            # every admitted tile waits on window 0 and none can release.
+            window_reserved = max(
+                0,
+                reservation_bytes - MEMORY_ADMISSION.held_startup_reservation_bytes(),
+            )
+            MEMORY_ADMISSION.acquire_window(self.tile_id, 0, window_reserved)
             worker.start()
 
             for received in range(len(windows)):
@@ -311,9 +320,9 @@ class RasterSrcTile(Tile):
                         )
 
                 window = windows[window_index]
-                if window_reservation_held:
-                    MEMORY_ADMISSION.release_window(reservation_bytes)
-                    window_reservation_held = False
+                if window_reserved:
+                    MEMORY_ADMISSION.release_window(window_reserved)
+                    window_reserved = 0
 
                 dispatch_seconds = perf_counter() - dispatch_started
                 LOGGER.debug(
@@ -346,7 +355,7 @@ class RasterSrcTile(Tile):
                 MEMORY_ADMISSION.acquire_window(
                     self.tile_id, window_index + 1, reservation_bytes
                 )
-                window_reservation_held = True
+                window_reserved = reservation_bytes
                 command_queue.put("continue")
 
             worker.join(timeout=60)
@@ -360,8 +369,8 @@ class RasterSrcTile(Tile):
                 )
         finally:
             MEMORY_ADMISSION.commit_tile_reservation()
-            if window_reservation_held:
-                MEMORY_ADMISSION.release_window(reservation_bytes)
+            if window_reserved:
+                MEMORY_ADMISSION.release_window(window_reserved)
             if worker.is_alive():
                 worker.terminate()
                 worker.join(timeout=10)

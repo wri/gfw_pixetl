@@ -42,6 +42,7 @@ class AdmissionSharedState:
     throttled: Any
     stats_active: Any
     stats_waiting: Any
+    active_tiles: Any
     enabled: bool
     cgroup_root: str
     high_watermark: float
@@ -63,6 +64,8 @@ class MemoryAdmissionController:
         self._throttled = _MP_CONTEXT.Value("b", 0, lock=False)
         self._stats_active = _MP_CONTEXT.Value("i", 0, lock=False)
         self._stats_waiting = _MP_CONTEXT.Value("i", 0, lock=False)
+        # Tiles inside tile_slot() in any process (admitted, not yet finished).
+        self._active_tiles = _MP_CONTEXT.Value("i", 0, lock=False)
 
         # Per-process state. Each transform worker handles one tile at a time.
         self._local_reservation_held = False
@@ -113,6 +116,7 @@ class MemoryAdmissionController:
             self._throttled.value = 0
             self._stats_active.value = 0
             self._stats_waiting.value = 0
+            self._active_tiles.value = 0
             self._local_reservation_held = False
             self._write_status_locked()
 
@@ -141,6 +145,7 @@ class MemoryAdmissionController:
                 throttled=self._throttled,
                 stats_active=self._stats_active,
                 stats_waiting=self._stats_waiting,
+                active_tiles=self._active_tiles,
                 enabled=self.enabled,
                 cgroup_root=self.cgroup_root,
                 high_watermark=self.high_watermark,
@@ -159,6 +164,7 @@ class MemoryAdmissionController:
         self._throttled = state.throttled
         self._stats_active = state.stats_active
         self._stats_waiting = state.stats_waiting
+        self._active_tiles = state.active_tiles
         self.enabled = state.enabled
         self.cgroup_root = state.cgroup_root
         self.high_watermark = state.high_watermark
@@ -197,6 +203,7 @@ class MemoryAdmissionController:
             "throttled": bool(self._throttled.value),
             "stats_active": int(self._stats_active.value),
             "stats_waiting": int(self._stats_waiting.value),
+            "active_tiles": int(self._active_tiles.value),
         }
         tmp = f"{STATUS_PATH}.{os.getpid()}.tmp"
         try:
@@ -238,6 +245,25 @@ class MemoryAdmissionController:
                 limit / GIB,
                 self._waiting.value,
             )
+
+    def _log_forced_admission(
+        self, what: str, tile_id: str, current: int, limit: int
+    ) -> None:
+        LOGGER.warning(
+            "Memory admission: admitting %s for tile %s above the high "
+            "watermark because no other work holds a reservation, so waiting "
+            "could not free memory (current=%.1fGiB limit=%.1fGiB)",
+            what,
+            tile_id,
+            current / GIB,
+            limit / GIB,
+        )
+
+    def held_startup_reservation_bytes(self) -> int:
+        """Bytes of tile startup reservation this process currently holds."""
+        if not self.enabled or not self._local_reservation_held:
+            return 0
+        return self.reservation_bytes
 
     def acquire_tile(self, tile_id: str) -> None:
         """Wait until another memory-intensive per-tile step can safely begin.
@@ -285,7 +311,13 @@ class MemoryAdmissionController:
                     self._set_throttled_locked(True, current, limit, projected)
                     throttled = True
 
-                if not throttled:
+                # Progress guarantee: with no tile in flight and nothing
+                # reserved, nothing can free memory for us, so waiting could
+                # last forever (e.g. a reservation larger than the headroom).
+                forced = throttled and reserved == 0 and self._active_tiles.value == 0
+                if not throttled or forced:
+                    if forced:
+                        self._log_forced_admission("tile", tile_id, current, limit)
                     if waiting_registered:
                         self._waiting.value -= 1
                     self._reserved_bytes.value += self.reservation_bytes
@@ -319,10 +351,17 @@ class MemoryAdmissionController:
     @contextmanager
     def tile_slot(self, tile_id: str) -> Iterator[None]:
         self.acquire_tile(tile_id)
+        if self.enabled:
+            with self._lock:
+                self._active_tiles.value += 1
         try:
             yield
         finally:
             self.release_tile()
+            if self.enabled:
+                with self._lock:
+                    self._active_tiles.value = max(0, self._active_tiles.value - 1)
+                    self._write_status_locked()
 
     def try_acquire_window(
         self,
@@ -354,6 +393,10 @@ class MemoryAdmissionController:
             if reservation_bytes is None
             else reservation_bytes
         )
+        if size <= 0:
+            # Nothing to reserve (e.g. the tile's startup reservation already
+            # covers this window).
+            return True
 
         with self._lock:
             current, limit = self._memory()
@@ -369,7 +412,13 @@ class MemoryAdmissionController:
             projected = current + reserved + size
             high = int(limit * self.high_watermark)
             if projected >= high:
-                return False
+                # Only reservations held by *other* work can be released while
+                # we wait; our own startup reservation cannot.
+                if reserved - self.held_startup_reservation_bytes() > 0:
+                    return False
+                self._log_forced_admission(
+                    f"window {window_index + 1}", tile_id, current, limit
+                )
 
             self._reserved_bytes.value += size
             self._write_status_locked()
@@ -467,7 +516,11 @@ class MemoryAdmissionController:
             projected = current + reserved + size
             high = int(limit * self.high_watermark)
             if projected >= high:
-                return False
+                # Only reservations held by *other* work can be released while
+                # we wait; our own startup reservation cannot.
+                if reserved - self.held_startup_reservation_bytes() > 0:
+                    return False
+                self._log_forced_admission("stats scan", tile_id, current, limit)
 
             self._reserved_bytes.value += size
             self._write_status_locked()

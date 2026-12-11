@@ -62,6 +62,9 @@ def test_tile_slot_cleans_up_uncommitted_reservation(tmp_path, monkeypatch):
 
 def test_tile_admission_waits_for_resume_watermark(tmp_path, monkeypatch):
     controller = _controller(tmp_path, monkeypatch, current_gib=75)
+    # Another tile is in flight, so waiting can make progress (with no tile in
+    # flight the progress guarantee would admit immediately).
+    controller._active_tiles.value = 1
     admitted = threading.Event()
 
     def acquire():
@@ -96,9 +99,7 @@ def test_tile_admission_waits_for_resume_watermark(tmp_path, monkeypatch):
         thread.join(timeout=1)
 
 
-def test_stats_reservations_are_atomic_and_count_toward_headroom(
-    tmp_path, monkeypatch
-):
+def test_stats_reservations_are_atomic_and_count_toward_headroom(tmp_path, monkeypatch):
     controller = _controller(tmp_path, monkeypatch, current_gib=60)
 
     # 60 GiB current + one 12 GiB stats reservation (the default) fits
@@ -187,3 +188,54 @@ def test_window_reservation_released_makes_capacity_available(tmp_path, monkeypa
     controller.release_window()
     assert controller.try_acquire_window("tile-b", 0)
     controller.release_window()
+
+
+def test_tile_admitted_when_nothing_else_is_in_flight(tmp_path, monkeypatch):
+    # A reservation larger than the headroom must not wait forever when no
+    # other tile could ever free memory: 75 + 8 >= 80.
+    controller = _controller(tmp_path, monkeypatch, current_gib=75)
+
+    with controller.tile_slot("only-tile"):
+        assert controller._active_tiles.value == 1
+        assert controller._reserved_bytes.value == 8 * GIB
+
+    assert controller._active_tiles.value == 0
+    assert controller._reserved_bytes.value == 0
+
+
+def test_window_and_stats_admitted_when_nothing_is_reserved(tmp_path, monkeypatch):
+    controller = _controller(tmp_path, monkeypatch, current_gib=79)
+
+    # Nothing reserved anywhere: waiting cannot free memory, so admit.
+    assert controller.try_acquire_window("tile-a", 3, 4 * GIB)
+    # Now something is reserved; the next one must wait for it.
+    assert not controller.try_acquire_window("tile-b", 0, 4 * GIB)
+    assert not controller.try_acquire_stats("tile-c", 4 * GIB)
+
+    controller.release_window(4 * GIB)
+    assert controller.try_acquire_stats("tile-c", 4 * GIB)
+    controller.release_stats(4 * GIB)
+
+
+def test_zero_byte_window_needs_no_headroom(tmp_path, monkeypatch):
+    controller = _controller(tmp_path, monkeypatch, current_gib=60)
+    controller.acquire_tile("startup")
+    controller._reserved_bytes.value = 30 * GIB  # far over the high watermark
+
+    assert controller.try_acquire_window("startup", 0, 0)
+    assert controller._reserved_bytes.value == 30 * GIB
+
+
+def test_startup_reservation_covers_first_window(tmp_path, monkeypatch):
+    # The hold-and-wait this guards against: tiles fill the headroom with
+    # startup reservations, then each asks for a full window on top of its own.
+    controller = _controller(tmp_path, monkeypatch, current_gib=60, limit_gib=100)
+    controller.acquire_tile("t0")  # 60 + 8 < 80
+    controller._local_reservation_held = False
+    controller.acquire_tile("t1")  # 60 + 16 < 80 (another worker process)
+
+    held = controller.held_startup_reservation_bytes()
+    assert held == 8 * GIB
+    # A full 8 GiB window would not fit (60 + 16 + 8 >= 80); the excess does.
+    assert not controller.try_acquire_window("t1", 0, 8 * GIB)
+    assert controller.try_acquire_window("t1", 0, max(0, 8 * GIB - held))
