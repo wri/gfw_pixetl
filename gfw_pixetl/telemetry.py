@@ -153,7 +153,7 @@ class ResourceReporter:
         self._previous_cpu_sample_monotonic: Optional[float] = None
 
         self.job_id = os.environ.get("AWS_BATCH_JOB_ID", "unknown")
-        self.attempt = os.environ.get("AWS_BATCH_JOB_ATTEMPT", "0")
+        self.attempt = os.environ.get("AWS_BATCH_JOB_ATTEMPT", "1")
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():

@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime
 from typing import Union
 
 from gfw_pixetl import ENV
@@ -26,7 +27,9 @@ class JsonOrTextFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         if os.getenv("PIXETL_LOG_JSON", "1") == "1":
             payload = {
-                "time": self.formatTime(record, datefmt="%Y-%m-%dT%H:%M:%S%z"),
+                "time": datetime.fromtimestamp(record.created)
+                .astimezone()
+                .isoformat(timespec="milliseconds"),
                 "level": record.levelname,
                 "logger": record.name,
                 "msg": record.getMessage(),

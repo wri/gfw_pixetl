@@ -1,5 +1,6 @@
 import json
 import logging
+from datetime import datetime
 from unittest import mock
 
 from click.testing import CliRunner
@@ -29,6 +30,9 @@ def test_setup_logging_is_idempotent_and_emits_json(monkeypatch, capsys):
     assert payload["logger"] == "pixetl.test"
     assert payload["msg"] == "hello"
     assert payload["process"]["pid"] > 0
+    # ISO 8601 with milliseconds and a UTC offset, e.g. 2026-01-01T00:00:00.123+00:00
+    assert datetime.fromisoformat(payload["time"]).tzinfo is not None
+    assert len(payload["time"].split("T")[1].split(".")[1]) == 3 + 6
 
 
 def test_configure_worker_logging_needs_no_parent_handler():

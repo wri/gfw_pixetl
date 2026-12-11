@@ -368,3 +368,15 @@ def test_reporter_keeps_sampling_after_a_failed_sample():
 
     assert len(calls) >= 4
     log.exception.assert_called_once()
+
+
+def test_attempt_defaults_match_between_metadata_and_samples(monkeypatch, capsys):
+    monkeypatch.delenv("AWS_BATCH_JOB_ATTEMPT", raising=False)
+
+    emit_telemetry_metadata("dataset", "v1")
+    metadata = json.loads(capsys.readouterr().out)
+    reporter = ResourceReporter(
+        logging.getLogger("test.telemetry"), ReporterConfig(), os.getpid()
+    )
+
+    assert metadata["Attempt"] == reporter.attempt == "1"
