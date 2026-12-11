@@ -130,3 +130,27 @@ def test_console_script_runs_main():
         pyproject = tomllib.load(src)
 
     assert pyproject["project"]["scripts"]["pixetl"] == "gfw_pixetl.pixetl:main"
+
+
+def test_main_runs_cli_when_telemetry_fails_to_start(monkeypatch):
+    import gfw_pixetl.pixetl as pixetl_module
+
+    class _FailingReporterManager(_FakeReporterManager):
+        def start(self, parent_pid=None):
+            super().start(parent_pid)
+            raise OSError("exec failed")
+
+    _FakeReporterManager.instances.clear()
+    cli = mock.Mock()
+    monkeypatch.setattr(pixetl_module, "ReporterManager", _FailingReporterManager)
+    monkeypatch.setattr(pixetl_module, "setup_logging", mock.Mock())
+    monkeypatch.setattr(pixetl_module, "cli", cli)
+    monkeypatch.setattr(
+        pixetl_module.signal, "getsignal", lambda sig: mock.sentinel.old
+    )
+    monkeypatch.setattr(pixetl_module.signal, "signal", mock.Mock())
+
+    pixetl_module.main()
+
+    cli.assert_called_once_with()
+    assert _FakeReporterManager.instances[0].stop_calls == 1

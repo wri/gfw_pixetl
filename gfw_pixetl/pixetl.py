@@ -165,7 +165,12 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
-        reporter.start(os.getpid())
+        try:
+            reporter.start(os.getpid())
+        except Exception:
+            # Telemetry is best-effort: never fail an ETL job because the
+            # reporter could not start. start() has already logged why.
+            LOGGER.warning("Continuing without resource telemetry")
         cli()
     finally:
         reporter.stop()
