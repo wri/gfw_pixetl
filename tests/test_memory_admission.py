@@ -239,3 +239,56 @@ def test_startup_reservation_covers_first_window(tmp_path, monkeypatch):
     # A full 8 GiB window would not fit (60 + 16 + 8 >= 80); the excess does.
     assert not controller.try_acquire_window("t1", 0, 8 * GIB)
     assert controller.try_acquire_window("t1", 0, max(0, 8 * GIB - held))
+
+
+def test_inactive_page_cache_does_not_count(tmp_path, monkeypatch):
+    # 85 GiB in use, but 30 GiB of it is inactive file cache the kernel will
+    # reclaim on demand: the 55 GiB working set leaves room for a tile.
+    controller = _controller(tmp_path, monkeypatch, current_gib=85)
+    controller._active_tiles.value = 1  # not the progress-guarantee path
+    (tmp_path / "memory.stat").write_text(
+        f"anon {50 * GIB}\nfile {35 * GIB}\ninactive_file {30 * GIB}\n"
+    )
+
+    assert controller._memory() == (55 * GIB, 100 * GIB)
+    controller.acquire_tile("00N_000E")
+    assert controller._reserved_bytes.value == 8 * GIB
+
+
+def test_cgroup_v1_memory_is_read(tmp_path):
+    from gfw_pixetl.telemetry import read_cgroup_memory
+
+    v1 = tmp_path / "memory"
+    v1.mkdir()
+    (v1 / "memory.usage_in_bytes").write_text(str(40 * GIB))
+    (v1 / "memory.limit_in_bytes").write_text(str(64 * GIB))
+    (v1 / "memory.stat").write_text(
+        f"cache {9 * GIB}\ntotal_rss {30 * GIB}\ntotal_cache {10 * GIB}\n"
+        f"total_inactive_file {6 * GIB}\n"
+    )
+
+    memory = read_cgroup_memory(str(tmp_path))
+    assert memory["usage_bytes"] == 40 * GIB
+    assert memory["limit_bytes"] == 64 * GIB
+    assert memory["working_set_bytes"] == 34 * GIB
+    assert memory["anon_bytes"] == 30 * GIB
+    assert memory["file_bytes"] == 10 * GIB
+
+    # v1 reports "unlimited" as a huge number.
+    (v1 / "memory.limit_in_bytes").write_text("9223372036854771712")
+    assert read_cgroup_memory(str(tmp_path))["limit_bytes"] is None
+
+
+def test_unavailable_cgroup_admits_and_warns_once(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(
+        MemoryAdmissionController, "_write_status_locked", lambda self: None
+    )
+    controller = MemoryAdmissionController()
+    controller.configure(enabled=True, cgroup_root=str(tmp_path / "missing"))
+
+    with caplog.at_level("WARNING"):
+        controller.acquire_tile("a")
+        assert controller.try_acquire_window("a", 0, GIB)
+        assert controller.try_acquire_stats("a", GIB)
+
+    assert sum("Memory admission unavailable" in r.message for r in caplog.records) == 1

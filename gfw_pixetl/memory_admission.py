@@ -1,10 +1,11 @@
 """Cgroup-aware admission control for memory-intensive per-tile work.
 
-The controller limits new tile, window, and statistics work when current
-cgroup memory plus outstanding reservations approaches the configured high
-watermark. Work resumes below a lower watermark to avoid oscillation.
-Windowed raster reads are the first user; the tile-level calls are
-generic enough for any stage whose per-tile memory footprint can spike.
+The controller limits new tile, window, and statistics work when the
+cgroup's working set (usage minus inactive page cache) plus outstanding
+reservations approaches the configured high watermark. Work resumes below
+a lower watermark to avoid oscillation. Windowed raster reads are the first
+user; the tile-level calls are generic enough for any stage whose per-tile
+memory footprint can spike.
 
 Workers use the ``spawn`` start method, so shared multiprocessing
 primitives are passed explicitly via :class:`AdmissionSharedState` and
@@ -21,7 +22,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
 from gfw_pixetl import get_module_logger
-from gfw_pixetl.telemetry import CGROUP_ROOT, _read_int
+from gfw_pixetl.telemetry import CGROUP_ROOT, read_cgroup_memory
 
 LOGGER = get_module_logger(__name__)
 
@@ -54,7 +55,7 @@ class AdmissionSharedState:
 
 
 class MemoryAdmissionController:
-    """Coordinate per-tile work admission using cgroup-v2 memory pressure."""
+    """Coordinate per-tile work admission using cgroup memory pressure."""
 
     def __init__(self) -> None:
         # Workers receive these primitives explicitly via AdmissionSharedState.
@@ -69,6 +70,7 @@ class MemoryAdmissionController:
 
         # Per-process state. Each transform worker handles one tile at a time.
         self._local_reservation_held = False
+        self._unavailable_warned = False
 
         self.enabled = False
         self.cgroup_root = CGROUP_ROOT
@@ -191,9 +193,30 @@ class MemoryAdmissionController:
             )
 
     def _memory(self) -> tuple[Optional[int], Optional[int]]:
-        current = _read_int(os.path.join(self.cgroup_root, "memory.current"))
-        limit = _read_int(os.path.join(self.cgroup_root, "memory.max"))
-        return current, limit
+        """Return (working set, limit) for the job's cgroup.
+
+        The working set excludes inactive page cache: raw memory.current
+        counts file pages the kernel keeps until there is pressure, so in an
+        I/O-heavy job it sits near the limit and admission would throttle on
+        cache, possibly with nothing running to create the pressure that
+        frees it.
+        """
+        memory = read_cgroup_memory(self.cgroup_root)
+        return memory["working_set_bytes"], memory["limit_bytes"]
+
+    def _warn_unavailable(self, what: str, tile_id: str) -> None:
+        """Warn once per process that admission cannot read cgroup memory."""
+        if self._unavailable_warned:
+            return
+        self._unavailable_warned = True
+        LOGGER.warning(
+            "Memory admission unavailable (first seen for %s of tile %s): cgroup "
+            "memory usage/limit could not be read under %s, or no limit is set. "
+            "Admitting all work without memory gating in this process.",
+            what,
+            tile_id,
+            self.cgroup_root,
+        )
 
     def _write_status_locked(self) -> None:
         payload = {
@@ -291,11 +314,7 @@ class MemoryAdmissionController:
                     if waiting_registered:
                         self._waiting.value -= 1
                         self._write_status_locked()
-                    LOGGER.warning(
-                        "Memory admission unavailable for tile %s: cgroup memory "
-                        "current/limit could not be read; admitting tile",
-                        tile_id,
-                    )
+                    self._warn_unavailable("admission", tile_id)
                     return
 
                 reserved = int(self._reserved_bytes.value)
@@ -401,11 +420,7 @@ class MemoryAdmissionController:
         with self._lock:
             current, limit = self._memory()
             if current is None or limit is None or limit <= 0:
-                LOGGER.warning(
-                    "Window admission unavailable for tile %s window %d; admitting window",
-                    tile_id,
-                    window_index + 1,
-                )
+                self._warn_unavailable(f"window {window_index + 1}", tile_id)
                 return True
 
             reserved = int(self._reserved_bytes.value)
@@ -506,10 +521,7 @@ class MemoryAdmissionController:
         with self._lock:
             current, limit = self._memory()
             if current is None or limit is None or limit <= 0:
-                LOGGER.warning(
-                    "Stats admission unavailable for tile %s; admitting scan",
-                    tile_id,
-                )
+                self._warn_unavailable("stats scan", tile_id)
                 return True
 
             reserved = int(self._reserved_bytes.value)
