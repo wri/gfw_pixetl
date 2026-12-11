@@ -40,7 +40,7 @@ def test_create_tiles_with_data(sample_vector_data, in_process_pipeline):
     ):
         pipe: VectorPipe = VectorPipe(layer, SUBSET_1x1_IDS)
 
-        (tiles, skipped_tiles, failed_tiles, existing_tiles) = pipe.create_tiles(
+        tiles, skipped_tiles, failed_tiles, existing_tiles = pipe.create_tiles(
             overwrite=False
         )
     assert len(tiles) == 1
@@ -99,6 +99,27 @@ def test_create_tiles_front_loads_complex_tiles():
         pipe.create_tiles(overwrite=False)
 
     assert built == [complex_, medium, simple]
+
+
+def test_statement_timeout_fails_only_that_tile():
+    import pytest
+    from psycopg2.errors import QueryCanceled
+    from sqlalchemy.exc import OperationalError
+
+    from gfw_pixetl.pipes.vector_pipe import _fail_tile_on_statement_timeout
+
+    tile = VectorSrcTile(SUBSET_1x1_IDS[0], some_grid, layer)
+    timeout = OperationalError(
+        "select ...", {}, QueryCanceled("canceling statement due to statement timeout")
+    )
+    _fail_tile_on_statement_timeout(tile, timeout, "source check")
+    assert tile.status == "failed (source check timed out)"
+
+    other = VectorSrcTile(SUBSET_1x1_IDS[1], some_grid, layer)
+    refused = OperationalError("select ...", {}, Exception("Connection refused"))
+    with pytest.raises(OperationalError):
+        _fail_tile_on_statement_timeout(other, refused, "source check")
+    assert other.status == "pending"
 
 
 def test_vector_admission_uses_configured_stats_reservation(monkeypatch):

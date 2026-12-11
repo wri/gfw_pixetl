@@ -111,7 +111,7 @@ class VectorSrcTile(Tile):
         # on (subset-filtered, or already existing at the destination) so
         # sorting by complexity_score never trips over a missing attribute.
         self.feature_count: int = 0
-        self.total_vertices: int = 0
+        self.geometry_bytes: int = 0
         self.complexity_score: int = 0
 
     def intersect_filter(self) -> TextClause:
@@ -124,6 +124,15 @@ class VectorSrcTile(Tile):
                             {self.bounds.top},
                             4326)
                     )""")
+
+    def bbox_filter(self) -> TextClause:
+        """Bounding-box overlap with the tile: index-only, no exact test."""
+        return text(f"""{GEOMETRY_COLUMN} && ST_MakeEnvelope(
+                            {self.bounds.left},
+                            {self.bounds.bottom},
+                            {self.bounds.right},
+                            {self.bounds.top},
+                            4326)""")
 
     def order_column(self, val) -> Column:
         if self.layer.order == "desc":
@@ -149,54 +158,60 @@ class VectorSrcTile(Tile):
     def src_vector_intersects(self) -> bool:
         """Check whether this tile intersects the source vector table.
 
-        While already paying for one round trip per tile, also capture
-        enough to score how expensive this tile's rasterize() burn is
-        likely to be: complexity_score combines feature count and total
-        vertex count, because count alone misses tiles whose slowness
-        comes from a handful of very complex features rather than many
-        simple ones. Concretely, in one WDPA run's burn timing, the single
-        slowest tile had only 24 features but ~1066s of burn time (vs. a
-        ~41s floor for most tiles) -- driven by vertex complexity a
-        feature count alone would never have flagged.
+        Also scores how expensive this tile's rasterize() burn is likely to
+        be, so VectorPipe.create_tiles() can dispatch the worst tiles first.
+        Count alone misses tiles whose slowness comes from a few very
+        complex features (one WDPA run's slowest tile had only 24 features
+        but ~1066s of burn time vs. a ~41s floor), so the score adds the
+        stored size of the geometries as a proxy for vertex count.
 
-        This changes the query from a cheap EXISTS ... LIMIT 1 (stops at
-        the first match) to a full aggregate scan of every intersecting
-        row, computing ST_NPoints for each -- a real, deliberate increase
-        in per-tile DB load, traded for being able to front-load the
-        tiles most likely to become a long tail (see VectorPipe.
-        create_tiles's sort by complexity_score).
+        Two queries, both bounded in cost:
+
+        - existence uses the exact ST_Intersects test with LIMIT 1, so it
+          stops at the first match (it must detoast geometries to test
+          them, so an aggregate over every intersecting row would load
+          every large polygon in full);
+        - the score only runs for intersecting tiles and uses the bounding
+          box operator (``&&``, answered from the GiST index and the
+          geometry header) with pg_column_size(), which reports the stored
+          size without decompressing or fetching TOASTed values.
         """
         engine = _get_engine()
 
-        sql = (
+        exists_sql = (
+            select([literal_column("1")])
+            .select_from(self.src_table())
+            .where(self.intersect_filter())
+            .limit(1)
+        )
+        score_sql = (
             select(
                 [
                     literal_column("count(*)").label("feature_count"),
-                    literal_column("coalesce(sum(st_npoints(geom)), 0)").label(
-                        "total_vertices"
-                    ),
+                    literal_column(
+                        f"coalesce(sum(pg_column_size({GEOMETRY_COLUMN})), 0)"
+                    ).label("geometry_bytes"),
                 ]
             )
             .select_from(self.src_table())
-            .where(self.intersect_filter())
+            .where(self.bbox_filter())
         )
 
         with engine.begin() as conn:
-            result = conn.execute(sql)
-            row = result.fetchone()
+            exists = conn.execute(exists_sql).fetchone() is not None
+            row = conn.execute(score_sql).fetchone() if exists else None
 
         self.feature_count = int(row.feature_count) if row else 0
-        self.total_vertices = int(row.total_vertices) if row else 0
-        self.complexity_score = self.feature_count + self.total_vertices
-
-        exists = self.feature_count > 0
+        self.geometry_bytes = int(row.geometry_bytes) if row else 0
+        # ~16 bytes per stored 2D vertex: put both terms on a vertex scale.
+        self.complexity_score = self.feature_count + self.geometry_bytes // 16
 
         logger.debug(
             f"Tile id {self.tile_id} "
             f"{'exists' if exists else 'does not exist'} "
             f"in database table {self.src.schema}.{self.src.table} "
-            f"(feature_count={self.feature_count}, "
-            f"total_vertices={self.total_vertices})"
+            f"(bbox candidates={self.feature_count}, "
+            f"geometry_bytes={self.geometry_bytes})"
         )
         return exists
 

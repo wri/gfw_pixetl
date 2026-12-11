@@ -3,6 +3,7 @@ from typing import Iterator, List, Optional, Set, Tuple
 import numpy as np
 
 from gfw_pixetl import get_module_logger
+from gfw_pixetl.errors import is_statement_timeout
 from gfw_pixetl.layers import VectorSrcLayer
 from gfw_pixetl.memory_admission import GIB, MEMORY_ADMISSION, AdmissionSharedState
 from gfw_pixetl.parallelpipe import Pipeline, Stage, stage
@@ -11,6 +12,25 @@ from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.tiles import Tile, VectorSrcTile
 
 LOGGER = get_module_logger(__name__)
+
+
+def _fail_tile_on_statement_timeout(
+    tile: VectorSrcTile, exc: Exception, what: str
+) -> None:
+    """Fail just this tile if its query hit DB_STATEMENT_TIMEOUT_MS.
+
+    An exception escaping a stage aborts the whole pipeline. A statement
+    timeout is specific to one tile's data, so record it on the tile and
+    let the rest of the run finish (the job still exits non-zero). Any
+    other error is re-raised, so a DB outage still fails fast.
+    """
+    if not is_statement_timeout(exc):
+        raise exc
+    LOGGER.error(
+        f"{what} for tile {tile.tile_id} exceeded the DB statement timeout "
+        f"({GLOBALS.db_statement_timeout_ms} ms): {exc}"
+    )
+    tile.status = f"failed ({what} timed out)"
 
 
 class VectorPipe(Pipe):
@@ -137,8 +157,12 @@ class VectorPipe(Pipe):
     def filter_src_tiles(tiles: Iterator[VectorSrcTile]) -> Iterator[VectorSrcTile]:
         """Only include tiles which intersect input vector extent."""
         for tile in tiles:
-            if tile.status == "pending" and not tile.src_vector_intersects():
-                tile.status = "skipped (does not intersect)"
+            if tile.status == "pending":
+                try:
+                    if not tile.src_vector_intersects():
+                        tile.status = "skipped (does not intersect)"
+                except Exception as e:
+                    _fail_tile_on_statement_timeout(tile, e, "source check")
             yield tile
 
     @staticmethod
@@ -149,7 +173,10 @@ class VectorPipe(Pipe):
         """Download vector data from the database."""
         for tile in tiles:
             if tile.status == "pending":
-                tile.fetch_data()
+                try:
+                    tile.fetch_data()
+                except Exception as e:
+                    _fail_tile_on_statement_timeout(tile, e, "data fetch")
             yield tile
 
     @staticmethod

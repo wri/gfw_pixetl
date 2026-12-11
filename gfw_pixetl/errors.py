@@ -1,4 +1,5 @@
 from psycopg2 import OperationalError as PsycoOperationalError
+from psycopg2.errors import QueryCanceled
 from rasterio import RasterioIOError
 from sqlalchemy.exc import OperationalError as SQLAOperationalError
 
@@ -75,6 +76,17 @@ def retry_if_rasterio_io_error(exception) -> bool:
     if is_rasterio_io_error:
         LOGGER.warning("RasterioIO Error - RETRY")
     return is_rasterio_io_error
+
+
+def is_statement_timeout(exception) -> bool:
+    """True if a DB query was cancelled, e.g. by statement_timeout.
+
+    Not retried: the same query against the same data would time out
+    again.
+    """
+    return isinstance(exception, QueryCanceled) or isinstance(
+        getattr(exception, "orig", None), QueryCanceled
+    )
 
 
 def retry_if_db_fell_over(exception) -> bool:
