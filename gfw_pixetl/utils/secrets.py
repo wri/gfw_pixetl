@@ -20,7 +20,6 @@ def set_google_application_credentials(credential_file):
 
         client = get_secret_client()
         response = client.get_secret_value(SecretId=GLOBALS.aws_gcs_key_secret_arn)
-        LOGGER.debug(response)
 
         os.makedirs(
             os.path.dirname(credential_file),
