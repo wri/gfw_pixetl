@@ -16,6 +16,7 @@ from gfw_pixetl.data_type import to_gdal_data_type
 from gfw_pixetl.errors import GDALError, retry_if_db_fell_over
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import VectorSrcLayer
+from gfw_pixetl.memory_admission import MEMORY_ADMISSION
 from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.sources import VectorSource
 from gfw_pixetl.tiles import Tile
@@ -313,6 +314,12 @@ class VectorSrcTile(Tile):
             raise
         else:
             self.set_local_dst(self.default_format)
+
+            # gdal_rasterize has exited, so its memory is gone. Give back the
+            # tile's admission reservation before postprocessing: a stats scan
+            # waiting for headroom while still holding it is a hold-and-wait
+            # that can stall every rasterize worker at once.
+            MEMORY_ADMISSION.release_tile()
 
             # invoking gdal-geotiff and compute stats here
             # instead of in a separate stage to assure we don't run out of memory

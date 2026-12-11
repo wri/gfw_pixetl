@@ -99,3 +99,39 @@ def test_create_tiles_front_loads_complex_tiles():
         pipe.create_tiles(overwrite=False)
 
     assert built == [complex_, medium, simple]
+
+
+def test_vector_admission_uses_configured_stats_reservation(monkeypatch):
+    monkeypatch.setattr(GLOBALS, "raster_stats_reservation_gib", 6.0)
+    configured = {}
+
+    def fake_configure(**kwargs):
+        configured.update(kwargs)
+
+    with mock.patch(
+        "gfw_pixetl.pipes.vector_pipe.MEMORY_ADMISSION.configure",
+        side_effect=fake_configure,
+    ):
+        VectorPipe(layer)._build_pipe([], 1)
+
+    assert configured["stats_reservation_bytes"] == 6 * GIB
+
+
+def test_rasterize_releases_reservation_before_postprocessing(monkeypatch):
+    tile = VectorSrcTile(SUBSET_1x1_IDS[0], some_grid, layer)
+    calls = []
+
+    monkeypatch.setattr(
+        "gfw_pixetl.tiles.vector_src_tile.run_gdal_subcommand",
+        lambda cmd, env=None: calls.append("rasterize"),
+    )
+    monkeypatch.setattr(
+        "gfw_pixetl.tiles.vector_src_tile.MEMORY_ADMISSION.release_tile",
+        lambda: calls.append("release"),
+    )
+    monkeypatch.setattr(tile, "set_local_dst", lambda fmt: None)
+    monkeypatch.setattr(tile, "postprocessing", lambda: calls.append("postprocess"))
+
+    tile.rasterize()
+
+    assert calls == ["rasterize", "release", "postprocess"]

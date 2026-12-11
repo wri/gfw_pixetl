@@ -90,6 +90,9 @@ class VectorPipe(Pipe):
             window_reservation_bytes=int(
                 GLOBALS.memory_admission_window_reservation_gib * GIB
             ),
+            # Vector tiles compute stats in Tile.postprocessing() too; without
+            # this the controller's built-in 12 GiB default applied.
+            stats_reservation_bytes=int(GLOBALS.raster_stats_reservation_gib * GIB),
             poll_seconds=GLOBALS.memory_admission_poll_seconds,
         )
 
