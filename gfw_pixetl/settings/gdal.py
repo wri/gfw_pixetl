@@ -31,7 +31,9 @@ class GdalEnv(EnvSettings):
     gdal_disable_readdir_on_open: Optional[str] = None
     gdal_http_max_retry: int = 4
     gdal_http_retry_delay: int = 10
-    vsi_cache: str = "YES"  # file can be cached in RAM.  Content in that cache is discarded when the file handle is closed.
+    vsi_cache: str = (
+        "YES"  # file can be cached in RAM.  Content in that cache is discarded when the file handle is closed.
+    )
     aws_https: Optional[str] = None
     aws_virtual_hosting: Optional[str] = None
     aws_s3_endpoint: Optional[str] = None  # Populated at call time via get_gdal_env()
@@ -51,6 +53,12 @@ class GdalEnv(EnvSettings):
         return v
 
 
+# Do not set GDAL_CACHEMAX process-wide. Raster transforms benefit from GDAL's
+# normal cache behavior, while vector rasterization and GeoTIFF copy operations
+# need bounded caches to prevent concurrent subprocesses from consuming a large
+# fraction of host memory. Tile.gdal_cachemax_mb provides per-operation sizing.
+
+
 def get_gdal_env() -> dict:
     """Return a fresh GDAL environment dict, re-reading AWS_ENDPOINT_URL each
     time.
@@ -63,8 +71,6 @@ def get_gdal_env() -> dict:
     return GdalEnv(aws_s3_endpoint=set_aws_s3_endpoint()).env_dict()
 
 
-# Backwards-compatible module-level constant for code paths that import GDAL_ENV
-# directly and are not sensitive to late-bound environment changes (e.g. static
-# config reads at startup).  S3-sensitive paths (fetch_metadata, run_gdal_subcommand)
-# should call get_gdal_env() instead.
+# Static configuration may use this snapshot. S3-sensitive paths should call
+# get_gdal_env() so late-bound endpoint configuration is respected.
 GDAL_ENV = get_gdal_env()

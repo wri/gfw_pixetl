@@ -3,6 +3,7 @@ from copy import deepcopy
 from math import isclose
 
 import numpy as np
+import pytest
 import rasterio
 from rasterio.enums import ColorInterp
 
@@ -77,6 +78,49 @@ def test_transform_final(LAYER):
     assert not hasattr(src_profile, "compress")
 
     os.remove(tile.local_dst[tile.default_format].uri)
+
+
+def test_transform_writes_both_geotiff_formats_directly(LAYER, monkeypatch):
+    """Raster source windows produce both final TIFFs without CreateCopy."""
+    assert isinstance(LAYER, layers.RasterSrcLayer)
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+
+    def fail_if_copied(*args, **kwargs):
+        raise AssertionError(
+            "raster-source transform must not run full-raster CreateCopy"
+        )
+
+    monkeypatch.setattr("gfw_pixetl.tiles.tile._copy_geotiff_spawned", fail_if_copied)
+
+    tile.transform()
+
+    assert set(tile.local_dst) == {"geotiff", "gdal-geotiff"}
+    geotiff_uri = tile.local_dst["geotiff"].uri
+    gdal_geotiff_uri = tile.local_dst["gdal-geotiff"].uri
+
+    with (
+        rasterio.Env(**GDAL_ENV),
+        rasterio.open(geotiff_uri) as geotiff,
+        rasterio.open(gdal_geotiff_uri) as gdal_geotiff,
+    ):
+        np.testing.assert_array_equal(geotiff.read(), gdal_geotiff.read())
+        assert geotiff.crs == gdal_geotiff.crs
+        assert geotiff.transform == gdal_geotiff.transform
+        assert geotiff.width == gdal_geotiff.width
+        assert geotiff.height == gdal_geotiff.height
+        assert geotiff.count == gdal_geotiff.count
+        assert geotiff.dtypes == gdal_geotiff.dtypes
+        assert geotiff.nodatavals == gdal_geotiff.nodatavals
+        assert geotiff.block_shapes == gdal_geotiff.block_shapes
+        assert geotiff.compression.value.lower() == "deflate"
+        assert (
+            gdal_geotiff.compression.value.lower()
+            == LAYER.dst_profile["compress"].lower()
+        )
+        assert gdal_geotiff.profile["interleave"] == "band"
+
+    os.remove(geotiff_uri)
+    os.remove(gdal_geotiff_uri)
 
 
 def test_transform_final_wm():
@@ -313,15 +357,15 @@ def test_window_worker_reports_unpicklable_errors_with_traceback():
     import queue as queue_module
 
     import dill
-
-    from gfw_pixetl.decorators import WorkerProcessError
     from rasterio.windows import Window
 
+    from gfw_pixetl.decorators import WorkerProcessError
     from gfw_pixetl.tiles.raster_src_tile import _persistent_window_worker
 
     results = queue_module.Queue()
+    commands = queue_module.Queue()
     _persistent_window_worker(
-        results, dill.dumps(_FailingWindowTile()), [Window(0, 0, 1, 1)]
+        results, commands, dill.dumps(_FailingWindowTile()), [Window(0, 0, 1, 1)]
     )
 
     kind, window_index, (exc, child_traceback) = results.get_nowait()
@@ -329,3 +373,25 @@ def test_window_worker_reports_unpicklable_errors_with_traceback():
     assert isinstance(exc, WorkerProcessError)
     assert "window exploded" in str(exc)
     assert "_transform_window_in_current_process" in child_traceback
+
+
+def test_tile_is_rerun_when_window_worker_is_killed(LAYER, monkeypatch):
+    from gfw_pixetl.decorators import SubprocessKilledError
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    outcomes = [SubprocessKilledError("killed by SIGKILL"), True]
+
+    def fake_process_windows():
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(tile, "_process_windows", fake_process_windows)
+    monkeypatch.setattr(GLOBALS, "raster_tile_kill_retries", 1)
+    assert tile._process_windows_with_kill_retries() is True
+
+    outcomes[:] = [SubprocessKilledError("killed by SIGKILL")] * 2
+    with pytest.raises(SubprocessKilledError):
+        tile._process_windows_with_kill_retries()

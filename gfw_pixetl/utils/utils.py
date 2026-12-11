@@ -20,7 +20,6 @@ from gfw_pixetl import get_module_logger
 from gfw_pixetl.errors import _file_does_not_exist, retry_if_rasterio_error
 from gfw_pixetl.models.types import Bounds
 from gfw_pixetl.settings.gdal import get_gdal_env
-from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.utils.path import create_dir
 
 LOGGER = get_module_logger(__name__)
@@ -129,16 +128,6 @@ def get_bucket(env: Optional[str] = None) -> str:
     if env != "production":
         bucket += f"-{env}"
     return bucket
-
-
-def available_memory_per_process_bytes() -> float:
-    return available_memory_per_process_mb() * 1000000
-
-
-def available_memory_per_process_mb() -> float:
-    mem = GLOBALS.max_mem / GLOBALS.workers
-    LOGGER.info(f"Available memory per worker set to {mem} MB")
-    return mem
 
 
 def snapped_window(window: Window):

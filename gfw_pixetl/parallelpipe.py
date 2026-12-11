@@ -22,9 +22,9 @@ This version adds two things:
      b. Records an OomKillEvent on the error queue so the caller knows
         which stage was affected.
 
-2. OomKillEvent / OomKillException types that let callers (e.g. PixETL's
-   _process_pipe) distinguish an OOM kill from an ordinary exception and
-   react accordingly (typically: retry with fewer workers).
+2. OomKillEvent / OomKillException types that let callers distinguish an
+   involuntarily killed worker from an ordinary task exception and fail the
+   job without hanging the pipeline.
 """
 
 import logging
