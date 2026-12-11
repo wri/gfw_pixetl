@@ -1,91 +1,137 @@
-import sys
+import multiprocessing as mp
+import pickle
+import signal
 import traceback
 from functools import cached_property, wraps
-from multiprocessing import Process, Queue
+from multiprocessing.connection import wait
+
+import dill
 
 
 class SubprocessKilledError(Exception):
-    pass
+    """A child process was killed by a signal (typically the OOM killer)."""
+
+
+class WorkerProcessError(Exception):
+    """A child process failed without a usable exception of its own.
+
+    Raised when the child exits non-zero without reporting a result, or
+    when the exception it raised cannot be pickled back to the parent.
+    """
+
+
+def picklable_exception(exc: BaseException) -> BaseException:
+    """Return *exc* if it survives a pickle round trip, else a stand-in.
+
+    ``multiprocessing`` queues pickle items in a background feeder
+    thread; an exception that cannot be pickled is dropped there with
+    only a message on stderr, and the parent never hears about it.
+    Checking here keeps the failure reportable.
+    """
+    try:
+        pickle.loads(pickle.dumps(exc))
+        return exc
+    except Exception:
+        return WorkerProcessError(f"{type(exc).__qualname__}: {exc}")
+
+
+def with_child_traceback(exc: BaseException, child_traceback: str) -> BaseException:
+    """Attach the child's formatted traceback to *exc* as a note.
+
+    An exception unpickled in the parent has no traceback of its own;
+    the note makes ``LOGGER.exception`` in the parent print where the
+    error actually happened.
+    """
+    if child_traceback and hasattr(exc, "add_note"):
+        exc.add_note("Traceback from child process:\n" + child_traceback.rstrip())
+    return exc
+
+
+def exit_without_result_error(what: str, exitcode) -> Exception:
+    """Describe a child that ended without reporting a result or error."""
+    if exitcode is not None and exitcode < 0:
+        try:
+            name = signal.Signals(-exitcode).name
+        except ValueError:
+            name = f"signal {-exitcode}"
+        return SubprocessKilledError(f"{what} was killed by {name}")
+    return WorkerProcessError(
+        f"{what} exited with code {exitcode} without reporting a result"
+    )
 
 
 def lazy_property(fn):
-    """Lazy-evaluated property backed by functools.cached_property.
-
-    Behaves identically to the old hand-rolled version but delegates to
-    the stdlib implementation, which is well-tested and supports cache
-    invalidation via ``del obj.<name>``.  This is important for the OOM
-    retry path, where we need to clear cached state that references files
-    inside a tile's work directory before that directory is recreated.
-
-    The ``cached_property`` descriptor stores its value in the instance
-    ``__dict__`` under the function's own name, so deletion is simply:
-
-        del tile.src               # clears RasterSrcTile.src cache
-        del tile.intersecting_window
-
-    Note: ``cached_property`` is not re-entrant; if two threads access the
-    same unset property simultaneously they may both compute it.  That is
-    fine here because each tile is only ever touched by one worker at a time.
-    """
+    """Return a cached property that can be invalidated with ``del
+    obj.attr``."""
     return cached_property(fn)
 
 
+def _processify_target(conn, func_bytes, args, kwargs):
+    """Run a processified callable in a spawned child process."""
+    # Spawned children configure logging independently of the parent.
+    from gfw_pixetl.logs import configure_worker_logging
+
+    configure_worker_logging("INFO")
+    func = dill.loads(func_bytes)
+    try:
+        ret = func(*args, **kwargs)
+    except Exception as exc:
+        error = (picklable_exception(exc), traceback.format_exc())
+        ret = None
+    else:
+        error = None
+
+    try:
+        conn.send((ret, error))
+    finally:
+        conn.close()
+
+
 def processify(func):
-    """Decorator to run a function as a process.
+    """Decorator to run a function synchronously in a spawned process.
 
-    Be sure that every argument and the return value
-    is *picklable*.
-    The created process is joined, so the code is
-    synchronous.
-    Modified from original to not hang when subprocess
-    gets killed (such as from OOM).
-    Credits: https://gist.github.com/schlamar/2311116
+    Arguments and return values must be picklable.  ``spawn`` is used
+    explicitly so this helper remains safe when native libraries have
+    created threads in the parent process.
     """
-
-    def process_func(q, *args, **kwargs):
-        try:
-            ret = func(*args, **kwargs)
-        except Exception:
-            ex_type, ex_value, tb = sys.exc_info()
-            error = ex_type, ex_value, "".join(traceback.format_tb(tb))
-            ret = None
-        else:
-            error = None
-
-        q.put((ret, error))
-
-    # register the original function with a different name
-    # in sys.modules so it is picklable
-    process_func.__name__ = func.__name__ + "_processify_func"
-    setattr(sys.modules[__name__], process_func.__name__, process_func)
 
     @wraps(func)
     def wrapper(*args, **kwargs):
-        q = Queue()
-        p = Process(target=process_func, args=(q, *args), kwargs=kwargs)
-
-        error = None
-        ret = None
-        untimely_death = False
+        ctx = mp.get_context("spawn")
+        recv_conn, send_conn = ctx.Pipe(duplex=False)
+        p = ctx.Process(
+            target=_processify_target,
+            args=(send_conn, dill.dumps(func), args, kwargs),
+        )
 
         p.start()
+        send_conn.close()
 
-        while p.is_alive():
-            p.join(timeout=60)  # TODO: Make configurable
-            exit_code = p.exitcode
-            if exit_code is None:
-                continue
-            elif exit_code < 0:
-                untimely_death = True
-                break
-            # Timeout for improbable case the processify exception handling itself fails
-            ret, error = q.get(timeout=60)
+        # A pipe rather than a Queue: no feeder thread, and we read the result
+        # as soon as it is readable instead of joining first (a child blocked
+        # writing a result larger than the pipe buffer would never exit).
+        result = None
+        try:
+            wait([recv_conn, p.sentinel])
+            if recv_conn.poll():
+                try:
+                    result = recv_conn.recv()
+                except EOFError:
+                    result = None
+            p.join()
+        finally:
+            recv_conn.close()
+            if p.is_alive():
+                p.terminate()
+                p.join()
 
-        if untimely_death:
-            raise SubprocessKilledError("Process was killed")
-        elif error:
-            _, ex_value, _ = error
-            raise ex_value
+        if result is None:
+            raise exit_without_result_error("Processified child", p.exitcode)
+
+        ret, error = result
+        if error:
+            exc, child_traceback = error
+            raise with_child_traceback(exc, child_traceback)
         return ret
 
     return wrapper

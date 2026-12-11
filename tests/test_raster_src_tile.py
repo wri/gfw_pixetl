@@ -297,3 +297,35 @@ def test__block_byte_size_single(LAYER):
 def test__block_byte_size_multi(LAYER_MULTI):
     tile = RasterSrcTile("10N_010E", LAYER_MULTI.grid, LAYER_MULTI)
     assert tile._block_byte_size() == 2 * 2 * 400 * 400
+
+
+class _UnpicklableWindowError(Exception):
+    def __reduce__(self):
+        raise TypeError("cannot pickle this exception")
+
+
+class _FailingWindowTile:
+    def _transform_window_in_current_process(self, window):
+        raise _UnpicklableWindowError("window exploded")
+
+
+def test_window_worker_reports_unpicklable_errors_with_traceback():
+    import queue as queue_module
+
+    import dill
+
+    from gfw_pixetl.decorators import WorkerProcessError
+    from rasterio.windows import Window
+
+    from gfw_pixetl.tiles.raster_src_tile import _persistent_window_worker
+
+    results = queue_module.Queue()
+    _persistent_window_worker(
+        results, dill.dumps(_FailingWindowTile()), [Window(0, 0, 1, 1)]
+    )
+
+    kind, window_index, (exc, child_traceback) = results.get_nowait()
+    assert (kind, window_index) == ("error", 0)
+    assert isinstance(exc, WorkerProcessError)
+    assert "window exploded" in str(exc)
+    assert "_transform_window_in_current_process" in child_traceback
