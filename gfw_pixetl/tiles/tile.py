@@ -4,6 +4,7 @@ import os
 import shutil
 import traceback
 from abc import ABC
+from multiprocessing.connection import wait
 from time import perf_counter
 from typing import Dict, Optional
 
@@ -12,7 +13,7 @@ from rasterio.coords import BoundingBox
 from rasterio.crs import CRS
 
 from gfw_pixetl import get_module_logger
-from gfw_pixetl.decorators import SubprocessKilledError
+from gfw_pixetl.decorators import SubprocessKilledError, exit_without_result_error
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import Layer
 from gfw_pixetl.memory_admission import MEMORY_ADMISSION
@@ -55,17 +56,22 @@ def _copy_geotiff_spawned(src_uri, dst_uri, profile, gdal_cachemax_mb=None) -> N
     process.start()
     send_conn.close()
     try:
-        process.join()
+        # Read before joining: a report larger than the pipe buffer (a long
+        # traceback) would otherwise block the child's send() and the join.
+        wait([recv_conn, process.sentinel])
+        report = None
         if recv_conn.poll():
-            ok, error = recv_conn.recv()
+            try:
+                report = recv_conn.recv()
+            except EOFError:
+                report = None
+        process.join()
+        if report is not None:
+            ok, error = report
             if not ok:
                 raise RuntimeError(f"GeoTIFF copy subprocess failed:\n{error}")
-        elif process.exitcode != 0:
-            raise RuntimeError(
-                f"GeoTIFF copy subprocess exited with code {process.exitcode}"
-            )
         else:
-            raise RuntimeError("GeoTIFF copy subprocess returned no result")
+            raise exit_without_result_error("GeoTIFF copy subprocess", process.exitcode)
     finally:
         recv_conn.close()
         if process.is_alive():
