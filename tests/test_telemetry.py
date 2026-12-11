@@ -57,6 +57,10 @@ def test_read_cgroup_v2_stats(cgroup_tmp_path):
         cgroup_tmp_path / "memory.events",
         "low 0\nhigh 1\nmax 3\noom 2\noom_kill 1\noom_group_kill 0\n",
     )
+    _write(
+        cgroup_tmp_path / "memory.stat",
+        "anon 402653184\nfile 134217728\ninactive_file 100663296\n",
+    )
     _write(cgroup_tmp_path / "cpu.max", "200000 100000\n")
     _write(
         cgroup_tmp_path / "cpu.stat",
@@ -68,6 +72,9 @@ def test_read_cgroup_v2_stats(cgroup_tmp_path):
     assert stats == {
         "memory_limit_bytes": 1073741824,
         "memory_usage_bytes": 536870912,
+        "memory_working_set_bytes": 536870912 - 100663296,
+        "memory_anon_bytes": 402653184,
+        "memory_file_bytes": 134217728,
         "memory_peak_bytes": 805306368,
         "memory_oom_events": 2,
         "memory_oom_kills": 1,
@@ -380,3 +387,61 @@ def test_attempt_defaults_match_between_metadata_and_samples(monkeypatch, capsys
     )
 
     assert metadata["Attempt"] == reporter.attempt == "1"
+
+
+def test_read_cgroup_v1_stats(cgroup_tmp_path):
+    gib = 1024**3
+    memory = cgroup_tmp_path / "memory"
+    cpu = cgroup_tmp_path / "cpu,cpuacct"
+    memory.mkdir()
+    cpu.mkdir()
+    _write(memory / "memory.usage_in_bytes", f"{40 * gib}\n")
+    _write(memory / "memory.limit_in_bytes", f"{64 * gib}\n")
+    _write(memory / "memory.max_usage_in_bytes", f"{50 * gib}\n")
+    _write(
+        memory / "memory.oom_control", "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n"
+    )
+    _write(
+        memory / "memory.stat",
+        f"cache {9 * gib}\nrss {8 * gib}\ntotal_rss {30 * gib}\n"
+        f"total_cache {10 * gib}\ntotal_inactive_file {6 * gib}\n",
+    )
+    _write(cpu / "cpu.cfs_quota_us", "400000\n")
+    _write(cpu / "cpu.cfs_period_us", "100000\n")
+    _write(cpu / "cpuacct.usage", "123456789000\n")
+
+    stats = read_cgroup_stats(str(cgroup_tmp_path))
+
+    assert stats == {
+        "memory_limit_bytes": 64 * gib,
+        "memory_usage_bytes": 40 * gib,
+        "memory_working_set_bytes": 34 * gib,
+        "memory_anon_bytes": 30 * gib,
+        "memory_file_bytes": 10 * gib,
+        "memory_peak_bytes": 50 * gib,
+        "memory_oom_events": None,
+        "memory_oom_kills": 2,
+        "cpu_quota_us": 400000,
+        "cpu_period_us": 100000,
+        "cpu_usage_usec": 123456789,
+    }
+    assert effective_cpu_count(stats) == 4.0
+
+
+def test_read_cgroup_v1_unlimited_values(cgroup_tmp_path):
+    memory = cgroup_tmp_path / "memory"
+    cpu = cgroup_tmp_path / "cpu"
+    memory.mkdir()
+    cpu.mkdir()
+    _write(memory / "memory.usage_in_bytes", "123\n")
+    _write(memory / "memory.limit_in_bytes", "9223372036854771712\n")
+    _write(cpu / "cpu.cfs_quota_us", "-1\n")
+    _write(cpu / "cpu.cfs_period_us", "100000\n")
+
+    stats = read_cgroup_stats(str(cgroup_tmp_path))
+
+    assert stats["memory_usage_bytes"] == 123
+    assert stats["memory_limit_bytes"] is None
+    assert stats["cpu_quota_us"] is None
+    assert stats["cpu_usage_usec"] is None  # no cpuacct directory
+    assert effective_cpu_count(stats) is None

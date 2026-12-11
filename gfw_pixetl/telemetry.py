@@ -97,31 +97,148 @@ def _read_keyed_int(path: str, key: str) -> Optional[int]:
     return None
 
 
-def read_cgroup_stats(cgroup_root: str = CGROUP_ROOT) -> Dict[str, Optional[int]]:
-    """Read resource accounting from the pixetl cgroups v2 hierarchy.
+# cgroup v1 reports "no limit" as a huge page-aligned number, not "max".
+_V1_UNLIMITED = 1 << 60
 
-    pixetl's Batch runtime is expected to use cgroups v2. Local
-    environments without a mounted v2 hierarchy simply return
-    unavailable values.
+
+def read_cgroup_memory(cgroup_root: str = CGROUP_ROOT) -> Dict[str, Optional[int]]:
+    """Read cgroup memory usage, limit and its page-cache breakdown.
+
+    ``working_set_bytes`` is usage minus inactive file cache, the same
+    measure the kubelet uses for eviction. Raw usage (``memory.current``)
+    also counts page cache, which the kernel keeps until there is memory
+    pressure, so it drifts toward the limit in any I/O-heavy job.
+
+    Reads cgroup v2 files at *cgroup_root*, falling back to the v1 memory
+    controller at ``<cgroup_root>/memory``.
     """
-    quota, period = _read_cpu_max(os.path.join(cgroup_root, "cpu.max"))
-    cpu_stat = os.path.join(cgroup_root, "cpu.stat")
-    memory_events = os.path.join(cgroup_root, "memory.events")
+    current = _read_int(os.path.join(cgroup_root, "memory.current"))
+    if current is not None:
+        limit = _read_int(os.path.join(cgroup_root, "memory.max"))
+        stat = os.path.join(cgroup_root, "memory.stat")
+        anon = _read_keyed_int(stat, "anon")
+        file = _read_keyed_int(stat, "file")
+        inactive_file = _read_keyed_int(stat, "inactive_file")
+    else:
+        v1 = os.path.join(cgroup_root, "memory")
+        current = _read_int(os.path.join(v1, "memory.usage_in_bytes"))
+        limit = _read_int(os.path.join(v1, "memory.limit_in_bytes"))
+        if limit is not None and limit >= _V1_UNLIMITED:
+            limit = None
+        stat = os.path.join(v1, "memory.stat")
+        anon = _read_keyed_int(stat, "total_rss")
+        file = _read_keyed_int(stat, "total_cache")
+        inactive_file = _read_keyed_int(stat, "total_inactive_file")
+
+    working_set = None
+    if current is not None:
+        working_set = max(0, current - (inactive_file or 0))
     return {
-        "memory_limit_bytes": _read_int(os.path.join(cgroup_root, "memory.max")),
-        "memory_usage_bytes": _read_int(os.path.join(cgroup_root, "memory.current")),
-        "memory_peak_bytes": _read_int(os.path.join(cgroup_root, "memory.peak")),
-        "memory_oom_events": _read_keyed_int(memory_events, "oom"),
-        "memory_oom_kills": _read_keyed_int(memory_events, "oom_kill"),
-        "cpu_quota_us": quota,
-        "cpu_period_us": period,
-        "cpu_usage_usec": _read_keyed_int(cpu_stat, "usage_usec"),
+        "usage_bytes": current,
+        "limit_bytes": limit,
+        "anon_bytes": anon,
+        "file_bytes": file,
+        "inactive_file_bytes": inactive_file,
+        "working_set_bytes": working_set,
     }
 
 
+def _first_existing_dir(cgroup_root: str, names: Tuple[str, ...]) -> Optional[str]:
+    for name in names:
+        path = os.path.join(cgroup_root, name)
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def _is_cgroup_v1(cgroup_root: str) -> bool:
+    """True when *cgroup_root* holds v1 per-controller directories.
+
+    A v2 (unified) hierarchy has cgroup.controllers at its root; a v1 one
+    mounts each controller as its own directory (memory/, cpu/, ...).
+    """
+    return not os.path.exists(
+        os.path.join(cgroup_root, "cgroup.controllers")
+    ) and os.path.isdir(os.path.join(cgroup_root, "memory"))
+
+
+def _read_cgroup_v1_cpu_and_events(cgroup_root: str) -> Dict[str, Optional[int]]:
+    """CPU and memory-event accounting from cgroup v1 controllers.
+
+    - CPU quota/period: cpu.cfs_quota_us / cpu.cfs_period_us (-1 = no
+      quota). Batch on EC2 usually sets CPU shares rather than a quota,
+      so expect no quota there.
+    - CPU usage: cpuacct.usage, in nanoseconds (converted to usec).
+    - Peak memory: memory.max_usage_in_bytes.
+    - OOM kills: "oom_kill" in memory.oom_control (kernel >= 4.13).
+      v1 has no equivalent of v2's "oom" event count, so that stays None.
+    """
+    mem_dir = os.path.join(cgroup_root, "memory")
+    cpu_dir = _first_existing_dir(cgroup_root, ("cpu,cpuacct", "cpu"))
+    acct_dir = _first_existing_dir(cgroup_root, ("cpu,cpuacct", "cpuacct"))
+
+    quota = period = usage_usec = None
+    if cpu_dir is not None:
+        quota = _read_int(os.path.join(cpu_dir, "cpu.cfs_quota_us"))
+        if quota is not None and quota < 0:
+            quota = None
+        period = _read_int(os.path.join(cpu_dir, "cpu.cfs_period_us"))
+    if acct_dir is not None:
+        usage_ns = _read_int(os.path.join(acct_dir, "cpuacct.usage"))
+        usage_usec = None if usage_ns is None else usage_ns // 1000
+
+    return {
+        "memory_peak_bytes": _read_int(
+            os.path.join(mem_dir, "memory.max_usage_in_bytes")
+        ),
+        "memory_oom_events": None,
+        "memory_oom_kills": _read_keyed_int(
+            os.path.join(mem_dir, "memory.oom_control"), "oom_kill"
+        ),
+        "cpu_quota_us": quota,
+        "cpu_period_us": period,
+        "cpu_usage_usec": usage_usec,
+    }
+
+
+def read_cgroup_stats(cgroup_root: str = CGROUP_ROOT) -> Dict[str, Optional[int]]:
+    """Read resource accounting for pixetl's cgroup.
+
+    Supports the cgroup v2 (unified) hierarchy and, for hosts such as
+    Amazon Linux 2, the v1 per-controller hierarchy. Values that cannot
+    be read are None.
+    """
+    memory = read_cgroup_memory(cgroup_root)
+    stats: Dict[str, Optional[int]] = {
+        "memory_limit_bytes": memory["limit_bytes"],
+        "memory_usage_bytes": memory["usage_bytes"],
+        "memory_working_set_bytes": memory["working_set_bytes"],
+        "memory_anon_bytes": memory["anon_bytes"],
+        "memory_file_bytes": memory["file_bytes"],
+    }
+
+    if _is_cgroup_v1(cgroup_root):
+        stats.update(_read_cgroup_v1_cpu_and_events(cgroup_root))
+        return stats
+
+    quota, period = _read_cpu_max(os.path.join(cgroup_root, "cpu.max"))
+    cpu_stat = os.path.join(cgroup_root, "cpu.stat")
+    memory_events = os.path.join(cgroup_root, "memory.events")
+    stats.update(
+        {
+            "memory_peak_bytes": _read_int(os.path.join(cgroup_root, "memory.peak")),
+            "memory_oom_events": _read_keyed_int(memory_events, "oom"),
+            "memory_oom_kills": _read_keyed_int(memory_events, "oom_kill"),
+            "cpu_quota_us": quota,
+            "cpu_period_us": period,
+            "cpu_usage_usec": _read_keyed_int(cpu_stat, "usage_usec"),
+        }
+    )
+    return stats
+
+
 def effective_cpu_count(stats: Dict[str, Optional[int]]) -> Optional[float]:
-    """Return the cgroup v2 CPU quota as a number of vCPUs, when
-    constrained."""
+    """Return the cgroup CPU quota as a number of vCPUs, when constrained."""
     quota = stats.get("cpu_quota_us")
     period = stats.get("cpu_period_us")
     if quota is None or period is None or period == 0:
@@ -281,6 +398,9 @@ class ResourceReporter:
             "child_process_count": child_count,
             "process_count": process_count,
             "cgroup_mem_used_bytes": mem_usage,
+            "cgroup_mem_working_set_bytes": stats.get("memory_working_set_bytes"),
+            "cgroup_mem_anon_bytes": stats.get("memory_anon_bytes"),
+            "cgroup_mem_file_bytes": stats.get("memory_file_bytes"),
             "cgroup_mem_peak_bytes": stats.get("memory_peak_bytes"),
             "cgroup_mem_limit_bytes": mem_limit,
             "cgroup_mem_percent": mem_percent,
@@ -305,7 +425,7 @@ class ResourceReporter:
     def _log_human(self, snap: Snapshot) -> None:
         self.log.info(
             "TS:%d procs:%s CPU:%s/%s-vCPU(%s%%) "
-            "cgrpMem:%s/%sB(%s%%) peak:%sB "
+            "cgrpMem:%s/%sB(%s%%) ws:%sB file:%sB peak:%sB "
             "RSS(total):%sB DISK:%s%% OOM:%s kills:%s",
             int(snap["timestamp"] or 0),
             self._display(snap["process_count"], ".0f"),
@@ -315,6 +435,8 @@ class ResourceReporter:
             self._display(snap["cgroup_mem_used_bytes"], ".0f"),
             self._display(snap["cgroup_mem_limit_bytes"], ".0f"),
             self._display(snap["cgroup_mem_percent"]),
+            self._display(snap["cgroup_mem_working_set_bytes"], ".0f"),
+            self._display(snap["cgroup_mem_file_bytes"], ".0f"),
             self._display(snap["cgroup_mem_peak_bytes"], ".0f"),
             self._display(snap["total_process_rss_bytes"], ".0f"),
             self._display(snap["disk_percent"]),
@@ -331,6 +453,9 @@ class ResourceReporter:
             "ChildrenRSS": ("children_rss_bytes", "Bytes"),
             "TotalProcessRSS": ("total_process_rss_bytes", "Bytes"),
             "CgroupMemUsed": ("cgroup_mem_used_bytes", "Bytes"),
+            "CgroupMemWorkingSet": ("cgroup_mem_working_set_bytes", "Bytes"),
+            "CgroupMemAnon": ("cgroup_mem_anon_bytes", "Bytes"),
+            "CgroupMemFile": ("cgroup_mem_file_bytes", "Bytes"),
             "CgroupMemPeak": ("cgroup_mem_peak_bytes", "Bytes"),
             "CgroupMemLimit": ("cgroup_mem_limit_bytes", "Bytes"),
             "CgroupMemPercent": ("cgroup_mem_percent", "Percent"),
