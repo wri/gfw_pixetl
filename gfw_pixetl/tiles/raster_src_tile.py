@@ -1,7 +1,6 @@
 import multiprocessing as mp
 import os
 import queue
-import sys
 import traceback
 from math import floor, sqrt
 from pathlib import Path
@@ -16,7 +15,13 @@ from rasterio.warp import transform_bounds
 from rasterio.windows import Window, bounds, from_bounds, union
 
 from gfw_pixetl import get_module_logger
-from gfw_pixetl.decorators import SubprocessKilledError, lazy_property
+from gfw_pixetl.decorators import (
+    SubprocessKilledError,
+    exit_without_result_error,
+    lazy_property,
+    picklable_exception,
+    with_child_traceback,
+)
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import RasterSrcLayer
 from gfw_pixetl.models.named_tuples import InputBandElement
@@ -59,13 +64,12 @@ def _persistent_window_worker(
     for window_index, window in enumerate(windows):
         try:
             result = tile._transform_window_in_current_process(window)
-        except Exception:
-            ex_type, ex_value, tb = sys.exc_info()
+        except Exception as exc:
             result_queue.put(
                 (
                     "error",
                     window_index,
-                    (ex_type, ex_value, "".join(traceback.format_tb(tb))),
+                    (picklable_exception(exc), traceback.format_exc()),
                 )
             )
             return
@@ -290,8 +294,8 @@ class RasterSrcTile(Tile):
                     except queue.Empty:
                         if worker.is_alive():
                             continue
-                        raise SubprocessKilledError(
-                            f"Persistent window worker exited with code {worker.exitcode}"
+                        raise exit_without_result_error(
+                            f"Window worker for tile {self.tile_id}", worker.exitcode
                         )
 
                 window = windows[window_index]
@@ -306,8 +310,11 @@ class RasterSrcTile(Tile):
                 dispatch_started = perf_counter()
 
                 if kind == "error":
-                    _, ex_value, _ = payload
-                    raise ex_value
+                    exc, child_traceback = payload
+                    # Re-raised for transform() to log once; the note carries
+                    # the child's traceback, which the unpickled exception
+                    # does not have.
+                    raise with_child_traceback(exc, child_traceback)
 
                 out_files.append(payload)
 
@@ -317,8 +324,8 @@ class RasterSrcTile(Tile):
                 worker.join(timeout=10)
                 raise SubprocessKilledError("Persistent window worker did not exit")
             if worker.exitcode != 0:
-                raise SubprocessKilledError(
-                    f"Persistent window worker exited with code {worker.exitcode}"
+                raise exit_without_result_error(
+                    f"Window worker for tile {self.tile_id}", worker.exitcode
                 )
         finally:
             if worker.is_alive():
