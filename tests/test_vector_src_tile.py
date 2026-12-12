@@ -3,12 +3,14 @@ import os
 import subprocess
 
 import geopandas
+from shapely.geometry import MultiPolygon, box
 from sqlalchemy.ext.declarative import declarative_base
 
 from gfw_pixetl.grids import LatLngGrid, grid_factory
 from gfw_pixetl.layers import VectorSrcLayer, layer_factory
 from gfw_pixetl.models.pydantic import LayerModel
 from gfw_pixetl.tiles import VectorSrcTile
+from gfw_pixetl.tiles.vector_src_tile import _clip_to_polygonal
 
 Base = declarative_base()
 
@@ -34,6 +36,9 @@ def test_vector_src_tile_intersects_data(sample_vector_data):
 
     tile: VectorSrcTile = VectorSrcTile("60N_010E", layer.grid, layer)
     assert tile.src_vector_intersects()
+    assert tile.feature_count > 0
+    assert tile.geometry_bytes > 0
+    assert tile.complexity_score == tile.feature_count + tile.geometry_bytes // 16
 
 
 def test_vector_src_tile_intersects_surrounding_tiles(sample_vector_data):
@@ -145,3 +150,31 @@ def test_vector_src_tile_rasterize_tiff_has_data(sample_vector_data):
     assert float(info["bands"][0]["metadata"][""]["STATISTICS_MINIMUM"]) <= float(
         info["bands"][0]["metadata"][""]["STATISTICS_MAXIMUM"]
     )
+
+
+def test_clip_to_polygonal_clips_to_tile():
+    tile_box = box(0, 0, 1, 1)
+
+    clipped = _clip_to_polygonal(box(0.5, 0.5, 2, 2), tile_box)
+
+    assert clipped.geom_type == "Polygon"
+    assert clipped.equals(box(0.5, 0.5, 1, 1))
+
+
+def test_clip_to_polygonal_drops_non_polygonal_parts():
+    tile_box = box(0, 0, 1, 1)
+    # The second polygon only shares an edge with the tile, so the
+    # intersection is a polygon plus a line: a GeometryCollection.
+    geom = MultiPolygon([box(0.5, 0.5, 2, 2), box(1, 0, 2, 0.5)])
+    assert geom.intersection(tile_box).geom_type == "GeometryCollection"
+
+    clipped = _clip_to_polygonal(geom, tile_box)
+
+    assert clipped.geom_type == "Polygon"
+    assert clipped.equals(box(0.5, 0.5, 1, 1))
+
+
+def test_clip_to_polygonal_outside_tile_is_empty():
+    clipped = _clip_to_polygonal(box(5, 5, 6, 6), box(0, 0, 1, 1))
+
+    assert clipped.is_empty
