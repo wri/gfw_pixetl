@@ -1,5 +1,5 @@
 import os
-from typing import Optional
+from typing import List, Optional
 
 import psutil
 import pydantic
@@ -12,31 +12,76 @@ from gfw_pixetl.settings.models import EnvSettings
 LOGGER = get_module_logger(__name__)
 
 
-def available_cpu_count() -> int:
-    """Return the number of logical CPUs available to this process.
+CPU_SYSFS_ROOT = "/sys/devices/system/cpu"
+
+
+def _available_cpus() -> List[int]:
+    """Return the logical CPU ids this process may run on.
 
     CPU affinity reflects container/cpuset restrictions when the
-    platform exposes it; fall back to the host-reported CPU count
-    elsewhere.
+    platform exposes it; fall back to all host CPUs elsewhere.
     """
     get_affinity = getattr(os, "sched_getaffinity", None)
     if get_affinity is not None:
         try:
-            return max(len(get_affinity(0)), 1)
+            cpus = sorted(get_affinity(0))
+            if cpus:
+                return cpus
         except OSError:
             pass
-    return max(os.cpu_count() or 1, 1)
+    return list(range(max(os.cpu_count() or 1, 1)))
+
+
+def available_cpu_count() -> int:
+    """Return the number of logical CPUs available to this process."""
+    return len(_available_cpus())
+
+
+def _read_text(path: str) -> Optional[str]:
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def available_physical_core_count(sysfs_root: str = CPU_SYSFS_ROOT) -> int:
+    """Return the number of physical cores among the CPUs available to this
+    process.
+
+    Each logical CPU's ``topology/core_cpus_list`` (or the older
+    ``thread_siblings_list``) names the logical CPUs that share its
+    physical core; counting the distinct lists over the available CPUs
+    counts cores. This gives the right answer without per-architecture
+    rules: two SMT threads per core on most x86 EC2 instances, one on
+    Graviton (no SMT), one on x86 instances launched with a single
+    thread per core, and partial cores when a cpuset grants only one
+    thread of a core.
+
+    If the topology cannot be read (some sandboxes and hypervisors do not
+    expose it), returns the logical CPU count instead.
+    """
+    cpus = _available_cpus()
+    cores = set()
+    for cpu in cpus:
+        topology = os.path.join(sysfs_root, f"cpu{cpu}", "topology")
+        siblings = _read_text(os.path.join(topology, "core_cpus_list")) or _read_text(
+            os.path.join(topology, "thread_siblings_list")
+        )
+        if siblings is None:
+            return len(cpus)
+        cores.add(siblings)
+    return max(len(cores), 1)
 
 
 def default_process_worker_count() -> int:
     """Return the default worker count for CPU-heavy processing.
 
-    PixETL processes are heavyweight (Python + GDAL) and do not benefit
-    from one process per SMT/logical CPU. Keep the execution ceiling at
-    half the available logical CPU count; PROCESS_WORKERS can still
-    override it.
+    One worker per physical core: pixETL processes are heavyweight
+    (Python + GDAL) and gain little from running on both SMT threads of a
+    core. PROCESS_WORKERS can still override it.
     """
-    return max(available_cpu_count() // 2, 1)
+    return available_physical_core_count()
 
 
 class Secret:
@@ -70,8 +115,8 @@ class Globals(EnvSettings):
     process_workers: PositiveInt = Field(
         default_process_worker_count(),
         description="Maximum number of local CPU-heavy worker processes. "
-        "Defaults to half the available logical CPUs to avoid oversubscribing "
-        "Python/GDAL workers on SMT-enabled hosts.",
+        "Defaults to the number of physical cores available (one worker per "
+        "core, not per SMT thread), read from the CPU topology.",
     )
     max_mem: PositiveInt = Field(
         psutil.virtual_memory()[1] / 1000000,
