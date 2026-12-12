@@ -5,7 +5,7 @@ import traceback
 from math import floor, sqrt
 from pathlib import Path
 from time import perf_counter
-from typing import Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import rasterio
@@ -35,7 +35,7 @@ from gfw_pixetl.tiles import Tile
 from gfw_pixetl.tiles.utils.named_tuples import Destination, Layer, Source
 from gfw_pixetl.tiles.utils.transform import transform
 from gfw_pixetl.utils import snapped_window
-from gfw_pixetl.utils.gdal import create_multiband_vrt
+from gfw_pixetl.utils.gdal import create_multiband_vrt, gdal_cachemax_env
 from gfw_pixetl.utils.utils import create_empty_file, fetch_metadata
 
 LOGGER = get_module_logger(__name__)
@@ -248,12 +248,10 @@ class RasterSrcTile(Tile):
         chunk_size = _gdal_cache_size(self._block_byte_size(), self._max_blocks)
         with rasterio.Env(
             **GDAL_ENV,
-            # A real int, not routed through GDAL_ENV's stringified dict --
-            # rasterio.Env(**kwargs) requires an int for this specific
-            # option (see just_copy_geotiff(), which hit the same
-            # requirement first). Bounds the general block cache; VSI
-            # /curl caching below is sized separately, per-file.
-            GDAL_CACHEMAX=self.gdal_cachemax_mb,
+            # Bounds the general block cache (in bytes; see
+            # gdal_cachemax_env()). VSI/curl caching below is sized
+            # separately, per-file.
+            **gdal_cachemax_env(self.gdal_cachemax_mb),
             VSI_CACHE_SIZE=chunk_size,  # Cache size for current file.
             CPL_VSIL_CURL_CHUNK_SIZE=chunk_size,  # Chunk size for partial downloads
         ):
@@ -433,20 +431,30 @@ class RasterSrcTile(Tile):
                 if dst_format != self.default_format
             ]
 
-            # transform() logs the window's single PERF record, including the
-            # source setup time measured here.
-            return transform(
-                self.tile_id,
-                window,
-                layer,
-                source,
-                destination,
-                additional_destinations=additional_destinations,
-                setup_seconds=setup_seconds,
-            )
+            # The window's reads, warps and writes happen here, after
+            # _src_to_vrt()'s Env has exited, so the cache bound has to be in
+            # force here too. Otherwise GDAL uses its default of 5% of host
+            # RAM per process.
+            with rasterio.Env(**self._window_gdal_env()):
+                # transform() logs the window's single PERF record, including
+                # the source setup time measured here.
+                return transform(
+                    self.tile_id,
+                    window,
+                    layer,
+                    source,
+                    destination,
+                    additional_destinations=additional_destinations,
+                    setup_seconds=setup_seconds,
+                )
         finally:
             vrt.close()
             src.close()
+
+    def _window_gdal_env(self) -> Dict[str, Any]:
+        """GDAL settings in force while a window is read, warped and
+        written."""
+        return {**gdal_cachemax_env(self.gdal_cachemax_mb)}
 
     def _direct_output_formats(self) -> Tuple[str, ...]:
         """Formats raster-source windows can produce without a full-raster
@@ -477,7 +485,7 @@ class RasterSrcTile(Tile):
         """
         LOGGER.debug(f"Create local output files for tile {self.tile_id}")
         output_formats = self._direct_output_formats()
-        with rasterio.Env(**GDAL_ENV, GDAL_CACHEMAX=self.gdal_cachemax_mb):
+        with rasterio.Env(**GDAL_ENV, **gdal_cachemax_env(self.gdal_cachemax_mb)):
             # Generate windows from the default output; both profiles share the
             # same raster geometry and block dimensions.
             with rasterio.open(

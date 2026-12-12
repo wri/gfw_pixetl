@@ -395,3 +395,43 @@ def test_tile_is_rerun_when_window_worker_is_killed(LAYER, monkeypatch):
     outcomes[:] = [SubprocessKilledError("killed by SIGKILL")] * 2
     with pytest.raises(SubprocessKilledError):
         tile._process_windows_with_kill_retries()
+
+
+def _gdal_cache_max_bytes():
+    """GDAL's current block-cache limit, from the libgdal rasterio loaded."""
+    import ctypes
+    import glob
+
+    libdir = os.path.join(os.path.dirname(rasterio.__file__), "..", "rasterio.libs")
+    candidates = glob.glob(os.path.join(libdir, "libgdal*.so*"))
+    if not candidates:
+        pytest.skip("rasterio's bundled libgdal not found")
+    gdal = ctypes.CDLL(candidates[0])
+    gdal.GDALGetCacheMax64.restype = ctypes.c_int64
+    return gdal.GDALGetCacheMax64()
+
+
+def test_gdal_cachemax_env_is_in_bytes():
+    from gfw_pixetl.utils.gdal import gdal_cachemax_env
+
+    assert gdal_cachemax_env(None) == {}
+    assert gdal_cachemax_env(512) == {"GDAL_CACHEMAX": 512 * 1024 * 1024}
+    with rasterio.Env(**gdal_cachemax_env(512)):
+        assert _gdal_cache_max_bytes() == 512 * 1024 * 1024
+
+
+def test_window_work_runs_under_the_cache_bound(LAYER, monkeypatch):
+    import gfw_pixetl.tiles.raster_src_tile as raster_src_tile
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    tile.gdal_cachemax_mb = 768
+    window = tile.windows()[0]
+    seen = {}
+
+    def fake_transform(*args, **kwargs):
+        seen["cache"] = _gdal_cache_max_bytes()
+
+    monkeypatch.setattr(raster_src_tile, "transform", fake_transform)
+    tile._transform_window_in_current_process(window)
+
+    assert seen["cache"] == 768 * 1024 * 1024
