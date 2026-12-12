@@ -1,5 +1,7 @@
 import os
 
+import pytest
+
 from gfw_pixetl.settings.globals import (
     Globals,
     available_cpu_count,
@@ -67,6 +69,7 @@ def test_default_process_worker_count_is_physical_cores(monkeypatch):
 
 def test_process_workers_default_and_env_override(monkeypatch):
     monkeypatch.delenv("PROCESS_WORKERS", raising=False)
+    monkeypatch.delenv("ALLOCATED_VCPUS", raising=False)
     assert Globals().process_workers == default_process_worker_count()
 
     monkeypatch.setenv("PROCESS_WORKERS", "2")
@@ -106,3 +109,39 @@ def test_cleanup_workers_default_and_env_override(monkeypatch):
 
     monkeypatch.setenv("CLEANUP_WORKERS", "3")
     assert Globals().cleanup_workers == 3
+
+
+@pytest.mark.parametrize(
+    "logical,physical,allocated,expected",
+    [
+        (96, 48, None, 48),  # x86 SMT, whole instance
+        (96, 48, 96, 48),  # job allocated the whole instance
+        (96, 48, 8, 4),  # small job packed onto an SMT host
+        (96, 48, 1, 1),  # never below one worker
+        (64, 64, 8, 8),  # Graviton: no SMT
+        (8, 4, 32, 4),  # allocation larger than the host
+    ],
+)
+def test_allocated_vcpus_caps_default_workers(
+    monkeypatch, logical, physical, allocated, expected
+):
+    monkeypatch.setattr(
+        "gfw_pixetl.settings.globals.available_cpu_count", lambda: logical
+    )
+    monkeypatch.setattr(
+        "gfw_pixetl.settings.globals.available_physical_core_count", lambda: physical
+    )
+    assert default_process_worker_count(allocated) == expected
+
+
+def test_allocated_vcpus_env(monkeypatch):
+    monkeypatch.setattr("gfw_pixetl.settings.globals.available_cpu_count", lambda: 96)
+    monkeypatch.setattr(
+        "gfw_pixetl.settings.globals.available_physical_core_count", lambda: 48
+    )
+    monkeypatch.delenv("PROCESS_WORKERS", raising=False)
+    monkeypatch.setenv("ALLOCATED_VCPUS", "4")
+    assert Globals().process_workers == 2
+
+    monkeypatch.setenv("PROCESS_WORKERS", "10")  # explicit setting wins
+    assert Globals().process_workers == 10

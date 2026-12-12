@@ -73,14 +73,26 @@ def available_physical_core_count(sysfs_root: str = CPU_SYSFS_ROOT) -> int:
     return max(len(cores), 1)
 
 
-def default_process_worker_count() -> int:
+def default_process_worker_count(allocated_vcpus: Optional[int] = None) -> int:
     """Return the default worker count for CPU-heavy processing.
 
     One worker per physical core: pixETL processes are heavyweight
     (Python + GDAL) and gain little from running on both SMT threads of a
     core. PROCESS_WORKERS can still override it.
+
+    When the job's vCPU allocation is known (*allocated_vcpus*), the
+    count is capped at the physical cores that allocation amounts to on
+    this host: half of it with two SMT threads per core, all of it
+    without SMT (e.g. Graviton). On AWS Batch with EC2, a job's vCPUs are
+    a CPU share, not a hard limit, so a small job packed onto a large
+    instance still sees every core; without the cap it would start a
+    worker per core of the whole instance.
     """
-    return available_physical_core_count()
+    cores = available_physical_core_count()
+    if allocated_vcpus:
+        threads_per_core = available_cpu_count() / cores
+        cores = min(cores, max(1, round(allocated_vcpus / threads_per_core)))
+    return cores
 
 
 class Secret:
@@ -111,11 +123,20 @@ class Globals(EnvSettings):
     #####################
     # Resource management
     ######################
+    allocated_vcpus: Optional[PositiveInt] = Field(
+        None,
+        description="The job's vCPU allocation, when the scheduler knows it "
+        "but cannot enforce it as a hard limit (AWS Batch on EC2 sets a CPU "
+        "share). Caps the default process_workers at the physical cores "
+        "this many vCPUs amount to on the host. Ignored when "
+        "process_workers is set.",
+    )
     process_workers: PositiveInt = Field(
-        default_process_worker_count(),
+        None,
         description="Maximum number of local CPU-heavy worker processes. "
         "Defaults to the number of physical cores available (one worker per "
-        "core, not per SMT thread), read from the CPU topology.",
+        "core, not per SMT thread), read from the CPU topology and capped "
+        "by allocated_vcpus when that is set.",
     )
     raster_window_target_mb: PositiveInt = Field(
         1024,
@@ -378,6 +399,12 @@ class Globals(EnvSettings):
         None,
         description="Endpoint URL for AWS Secretsmanager Server (required for Moto)",
     )
+
+    @pydantic.validator("process_workers", pre=True, always=True)
+    def set_process_workers(cls, v, *, values, **kwargs):
+        if v is None:
+            return default_process_worker_count(values.get("allocated_vcpus"))
+        return v
 
     @pydantic.validator("db_password", pre=True, always=True)
     def hide_password(cls, v):
