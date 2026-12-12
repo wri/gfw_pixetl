@@ -17,7 +17,6 @@ services:
       - PGDATABASE=_test
       - AWS_DEFAULT_PROFILE=gfw-dev
       - GOOGLE_APPLICATION_CREDENTIALS=/root/.gcs/private_key.json
-      - MAX_MEM=4000
       - PROCESS_WORKERS=2
 #      - GCS_KEY_SECRET_ARN=gcs/gfw-gee-export
 #      - AWS_ACCESS_KEY_ID=testing  # pragma: allowlist secret

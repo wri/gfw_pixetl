@@ -1,7 +1,6 @@
 import os
 from typing import List, Optional
 
-import psutil
 import pydantic
 from pydantic import Field, PositiveInt
 
@@ -117,10 +116,6 @@ class Globals(EnvSettings):
         description="Maximum number of local CPU-heavy worker processes. "
         "Defaults to the number of physical cores available (one worker per "
         "core, not per SMT thread), read from the CPU topology.",
-    )
-    max_mem: PositiveInt = Field(
-        psutil.virtual_memory()[1] / 1000000,
-        description="Max memory available to pixETL",
     )
     raster_window_target_mb: PositiveInt = Field(
         1024,
@@ -387,12 +382,6 @@ class Globals(EnvSettings):
     @pydantic.validator("db_password", pre=True, always=True)
     def hide_password(cls, v):
         return Secret(v) or None
-
-    @pydantic.validator("max_mem", pre=True, always=True)
-    def set_max_mem(cls, v, *, values, **kwargs):
-        max_mem = max(min(psutil.virtual_memory()[1] / 1000000, float(v)), 1)
-        LOGGER.info(f"Set maximum memory to {max_mem} MB")
-        return max_mem
 
 
 GLOBALS = Globals()
