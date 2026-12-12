@@ -1,6 +1,7 @@
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,9 +10,11 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 
 os.environ["ENV"] = "test"
 
+from gfw_pixetl.settings.globals import GLOBALS  # noqa: E402
 from gfw_pixetl.utils.sources import (  # noqa: E402
     _is_transient_download_error,
     download_source_file,
+    download_sources,
 )
 
 
@@ -22,6 +25,39 @@ def work_dir():
         yield d
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_download_sources_uses_bounded_thread_parallelism(work_dir):
+    files = [f"/vsigs/bucket/file-{i}.tif" for i in range(4)]
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    release = threading.Event()
+    downloaded = Path(work_dir) / "downloaded.tif"
+    downloaded.touch()
+
+    def fake_download(args):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            if active >= 2:
+                release.set()
+        release.wait(timeout=1)
+        with lock:
+            active -= 1
+        return downloaded
+
+    with (
+        patch("gfw_pixetl.utils.sources.get_gs_files", return_value=files),
+        patch(
+            "gfw_pixetl.utils.sources.download_source_file", side_effect=fake_download
+        ),
+        patch.object(GLOBALS, "download_workers", 4),
+    ):
+        download_sources(["gs://bucket/prefix/"], work_dir)
+
+    assert max_active >= 2
 
 
 def test_download_source_file_retries_transient_errors(work_dir):

@@ -21,8 +21,7 @@ def transform(
     destination: Destination,
     additional_destinations: Sequence[Destination] = (),
 ) -> Optional[str]:
-    """Read windows from input VRT, reproject, resample, transform and write to
-    destination.
+    """Read, transform, and write one window, with coarse phase timings.
 
     One DEBUG record is emitted per window so the time spent reading and
     reprojecting source data can be told apart from calculation and
@@ -74,6 +73,7 @@ def transform(
     LOGGER.debug(
         f"Masked Array size for tile {tile_id} after calc: {m_bytes(masked_array)} MB"
     )
+
     phase_started = perf_counter()
     array: np.ndarray = set_datatype(
         masked_array, window, destination.no_data, destination.datatype, tile_id

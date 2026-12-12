@@ -38,14 +38,11 @@ class VectorPipe(Pipe):
         self, overwrite
     ) -> Tuple[List[Tile], List[Tile], List[Tile], List[Tile]]:
         """Vector Pipe."""
-
         LOGGER.debug("Start Vector Pipe")
         tiles = self.collect_tiles(overwrite=overwrite)
 
         # Schedule expensive tiles first so long-running rasterizations overlap
-        # with the rest of the queue instead of creating a serial tail. Tiles
-        # that skipped the source check have a score of zero and keep their
-        # original relative order (Python's sort is stable).
+        # with the rest of the queue instead of creating a serial tail.
         tiles.sort(key=lambda tile: getattr(tile, "complexity_score", 0), reverse=True)
 
         workers = self._processing_workers()
@@ -136,7 +133,6 @@ class VectorPipe(Pipe):
         Then see in which target grid cell it would fall. Remove
         duplicated grid cells.
         """
-
         tiles: Set[VectorSrcTile] = set()
         for tile_id in self.grid.get_tile_ids():
             tiles.add(self._get_grid_tile(tile_id))

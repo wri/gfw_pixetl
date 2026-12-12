@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
@@ -191,14 +192,30 @@ def download_sources(source_uris: List[str], work_dir: str) -> List[str]:
 
     LOGGER.info(f"Complete list of file_uris to download: {file_uris}")
 
-    for file_uri, target_dir in file_uris:
-        file_path = download_source_file((file_uri, target_dir))
-        assert os.path.exists(
-            file_path
-        ), f"In download_sources. {file_path} does not exist!"
+    if file_uris:
+        download_workers = min(GLOBALS.download_workers, len(file_uris))
+        started = time.monotonic()
+        LOGGER.info(
+            f"Downloading {len(file_uris)} source files with "
+            f"{download_workers} concurrent workers"
+        )
 
-    # with ProcessPoolExecutor(max_workers=GLOBALS.process_workers) as executor:
-    #     for file_uri, target_dir in file_uris:
-    #         executor.submit(download_source_file, (file_uri, target_dir))
+        with ThreadPoolExecutor(
+            max_workers=download_workers, thread_name_prefix="source-download"
+        ) as executor:
+            futures = [
+                executor.submit(download_source_file, file_uri)
+                for file_uri in file_uris
+            ]
+            for future in as_completed(futures):
+                file_path = future.result()
+                assert os.path.exists(
+                    file_path
+                ), f"In download_sources. {file_path} does not exist!"
+
+        LOGGER.info(
+            f"Downloaded {len(file_uris)} source files in "
+            f"{time.monotonic() - started:.1f}s"
+        )
 
     return local_source_uris

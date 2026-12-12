@@ -11,6 +11,10 @@ from gfw_pixetl.utils.gdal import get_metadata
 
 LOGGER = get_module_logger(__name__)
 
+# Destination/source filtering is I/O-heavy and may touch S3/GDAL/AWS
+# credentials. Do not fan it out to the full CPU-heavy process pool.
+FILTER_WORKERS = min(GLOBALS.process_workers, 32)
+
 
 class Pipe(ABC):
     """Base Pipe including all the basic stages to seed, filter, delete and
@@ -92,7 +96,7 @@ class Pipe(ABC):
             yield tile
 
     @staticmethod
-    @stage(workers=GLOBALS.process_workers)
+    @stage(workers=FILTER_WORKERS)
     def filter_target_tiles(tiles: Iterator[Tile], overwrite: bool) -> Iterator[Tile]:
         """Don't process tiles if they already exist in target location, unless
         overwrite is set to True."""
@@ -113,7 +117,7 @@ class Pipe(ABC):
             yield tile
 
     @staticmethod
-    @stage(workers=GLOBALS.process_workers)
+    @stage(workers=GLOBALS.upload_workers)
     def upload_file(tiles: Iterator[Tile]) -> Iterator[Tile]:
         """Upload tile to target location."""
         for tile in tiles:
@@ -122,7 +126,7 @@ class Pipe(ABC):
             yield tile
 
     @staticmethod
-    @stage(workers=GLOBALS.process_workers)
+    @stage(workers=GLOBALS.cleanup_workers)
     def delete_work_dir(tiles: Iterator[Tile]) -> Iterator[Tile]:
         """Delete local files."""
         for tile in tiles:
@@ -134,7 +138,7 @@ class Pipe(ABC):
         return max(min(self.tiles_to_process, GLOBALS.process_workers), 1)
 
     def _build_pipe(self, tiles: List[Tile], workers: int) -> Pipeline:
-        """Build the pipeline for a given list of tiles and worker count.
+        """Construct the processing pipeline for *tiles*.
 
         Subclasses override this to configure their memory-intensive
         stage with the supplied worker count.
