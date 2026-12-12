@@ -167,6 +167,17 @@ class Globals(EnvSettings):
         "safety net: the rerun starts from scratch and waits for admission "
         "like any other window. 0 disables it.",
     )
+    raster_tile_gdal_threads: PositiveInt = Field(
+        2,
+        description="GDAL threads each raster tile's window worker uses: "
+        "the warp's NUM_THREADS option and GDAL_NUM_THREADS, which also "
+        "covers GeoTIFF compression and decompression. Windows within a "
+        "tile still run one after another; this parallelises the work inside "
+        "each window. Threads share the window's buffers and the process's "
+        "block cache (raster_gdal_cachemax_mb), so window reservations are "
+        "unchanged; see MALLOC_ARENA_MAX in the Dockerfile for the "
+        "allocator side. 1 restores single-threaded GDAL.",
+    )
     raster_gdal_cachemax_mb: PositiveInt = Field(
         4096,
         description="Per-process bound for GDAL_CACHEMAX (the general GDAL "

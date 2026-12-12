@@ -273,6 +273,9 @@ class RasterSrcTile(Tile):
                 # not by how many other workers happen to exist.
                 warp_mem_limit=GLOBALS.raster_window_target_mb,
                 resampling=self.layer.resampling,
+                # Split each warp chunk's rows across threads sharing the same
+                # buffers (memory stays within warp_mem_limit).
+                NUM_THREADS=str(GLOBALS.raster_tile_gdal_threads),
             )
 
         return src, vrt
@@ -452,9 +455,16 @@ class RasterSrcTile(Tile):
             src.close()
 
     def _window_gdal_env(self) -> Dict[str, Any]:
-        """GDAL settings in force while a window is read, warped and
-        written."""
-        return {**gdal_cachemax_env(self.gdal_cachemax_mb)}
+        """GDAL settings in force while a window is read, warped and written.
+
+        GDAL_NUM_THREADS lets GeoTIFF compress (and decompress) blocks
+        on several threads; the warp's own thread count is set on the
+        VRT.
+        """
+        return {
+            **gdal_cachemax_env(self.gdal_cachemax_mb),
+            "GDAL_NUM_THREADS": str(GLOBALS.raster_tile_gdal_threads),
+        }
 
     def _direct_output_formats(self) -> Tuple[str, ...]:
         """Formats raster-source windows can produce without a full-raster

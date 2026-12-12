@@ -435,3 +435,45 @@ def test_window_work_runs_under_the_cache_bound(LAYER, monkeypatch):
     tile._transform_window_in_current_process(window)
 
     assert seen["cache"] == 768 * 1024 * 1024
+
+
+def test_window_worker_uses_configured_gdal_threads(LAYER, monkeypatch):
+    import gfw_pixetl.tiles.raster_src_tile as raster_src_tile
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", 3)
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    window = tile.windows()[0]
+
+    src, vrt = tile._src_to_vrt()
+    try:
+        assert vrt.warp_extras["NUM_THREADS"] == "3"
+    finally:
+        vrt.close()
+        src.close()
+
+    seen = {}
+
+    def fake_transform(*args, **kwargs):
+        seen["threads"] = rasterio.env.getenv().get("GDAL_NUM_THREADS")
+
+    monkeypatch.setattr(raster_src_tile, "transform", fake_transform)
+    tile._transform_window_in_current_process(window)
+    assert seen["threads"] == "3"
+
+
+def test_threaded_transform_matches_single_threaded(LAYER, monkeypatch):
+    # Same pixels whichever thread count GDAL uses.
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    outputs = {}
+    for threads in (1, 2):
+        monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", threads)
+        tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+        for window in tile.windows():
+            tile._transform_window_in_current_process(window)
+        with rasterio.open(tile.get_local_dst_uri(tile.default_format)) as dst:
+            outputs[threads] = dst.read()
+        tile.remove_work_dir()
+
+    np.testing.assert_array_equal(outputs[1], outputs[2])
