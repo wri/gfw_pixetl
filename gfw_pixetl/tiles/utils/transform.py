@@ -20,18 +20,31 @@ def transform(
     source: Source,
     destination: Destination,
     additional_destinations: Sequence[Destination] = (),
+    setup_seconds: float = 0.0,
 ) -> Optional[str]:
     """Read, transform, and write one window, with coarse phase timings.
 
-    One DEBUG record is emitted per window so the time spent reading and
-    reprojecting source data can be told apart from calculation and
-    local output writes.
+    Exactly one DEBUG record ("PERF window") is emitted per window, with
+    the window's position and size, the array size as read, and the time
+    spent opening the source (*setup_seconds*, measured by the caller),
+    reading and reprojecting, checking for data, calculating, converting
+    the data type and writing every output.
     """
     total_started = perf_counter()
     out_file: Optional[str] = None
 
-    def m_bytes(arr):
-        return arr.nbytes / 1000000
+    def perf(has_data, read_mb, data_check_s, calc_s=0.0, dtype_s=0.0, write_s=0.0):
+        LOGGER.debug(
+            "PERF window "
+            f"tile={tile_id} col_off={int(window.col_off)} "
+            f"row_off={int(window.row_off)} width={int(window.width)} "
+            f"height={int(window.height)} read_mb={read_mb:.1f} "
+            f"setup_s={setup_seconds:.3f} read_s={read_seconds:.3f} "
+            f"data_check_s={data_check_s:.3f} calc_s={calc_s:.3f} "
+            f"dtype_s={dtype_s:.3f} write_s={write_s:.3f} "
+            f"total_s={setup_seconds + perf_counter() - total_started:.3f} "
+            f"has_data={'true' if has_data else 'false'}"
+        )
 
     phase_started = perf_counter()
     masked_array: MaskedArray = read_window(
@@ -44,44 +57,27 @@ def transform(
         tile_id,
     )
     read_seconds = perf_counter() - phase_started
-    LOGGER.debug(
-        f"Masked Array size for tile {tile_id} when read: {m_bytes(masked_array)} MB"
-    )
+    read_mb = masked_array.nbytes / 1000000
 
     phase_started = perf_counter()
     has_data = block_has_data(masked_array, tile_id)
     data_check_seconds = perf_counter() - phase_started
     if not has_data:
-        LOGGER.debug(f"{window} of tile {tile_id} has no data - skip")
         del masked_array
-        LOGGER.debug(
-            "PERF window "
-            f"tile={tile_id} read_s={read_seconds:.3f} "
-            f"data_check_s={data_check_seconds:.3f} calc_s=0.000 "
-            f"dtype_s=0.000 write_s=0.000 "
-            f"total_s={perf_counter() - total_started:.3f} has_data=false"
-        )
+        perf(False, read_mb, data_check_seconds)
         return out_file
-
-    LOGGER.debug(f"{window} of tile {tile_id} has data - continue")
 
     phase_started = perf_counter()
     masked_array = calc(
         masked_array, window, layer.calc_string, destination.count, tile_id
     )
     calc_seconds = perf_counter() - phase_started
-    LOGGER.debug(
-        f"Masked Array size for tile {tile_id} after calc: {m_bytes(masked_array)} MB"
-    )
 
     phase_started = perf_counter()
     array: np.ndarray = set_datatype(
         masked_array, window, destination.no_data, destination.datatype, tile_id
     )
     dtype_seconds = perf_counter() - phase_started
-    LOGGER.debug(
-        f"Array size for tile {tile_id} after set dtype: {m_bytes(masked_array)} MB"
-    )
     del masked_array
 
     phase_started = perf_counter()
@@ -107,11 +103,5 @@ def transform(
     write_seconds = perf_counter() - phase_started
     del array
 
-    LOGGER.debug(
-        "PERF window "
-        f"tile={tile_id} read_s={read_seconds:.3f} "
-        f"data_check_s={data_check_seconds:.3f} calc_s={calc_seconds:.3f} "
-        f"dtype_s={dtype_seconds:.3f} write_s={write_seconds:.3f} "
-        f"total_s={perf_counter() - total_started:.3f} has_data=true"
-    )
+    perf(True, read_mb, data_check_seconds, calc_seconds, dtype_seconds, write_seconds)
     return out_file

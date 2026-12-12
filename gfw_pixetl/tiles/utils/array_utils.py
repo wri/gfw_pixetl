@@ -20,12 +20,8 @@ def set_datatype(
     desired nodata value (current no data values will be updated and any values
     which already has new no data value will stay as is)"""
     if nodata_value is None:
-        LOGGER.debug(f"Set datatype for {dst_window} of tile {tile_id}")
         array = array.data.astype(datatype)
     elif isinstance(nodata_value, list):
-        LOGGER.debug(
-            f"Set datatype for entire array and no data value for each band for {dst_window} of tile {tile_id}"
-        )
         # make mypy happy. not sure why the isinstance check above alone doesn't do it
         nodata_list = cast(list, nodata_value)
         array = np.array(
@@ -33,9 +29,6 @@ def set_datatype(
         ).astype(datatype)
 
     else:
-        LOGGER.debug(
-            f"Set datatype and no data value for {dst_window} of tile {tile_id}"
-        )
         array = np.ma.filled(array, nodata_value).astype(datatype)
 
     return array
@@ -44,7 +37,7 @@ def set_datatype(
 def block_has_data(band_arrays: MaskedArray, tile_id) -> bool:
     """Check if current block has any data."""
     size = 0
-    for i, masked_array in enumerate(band_arrays):
+    for masked_array in band_arrays:
         msk = np.invert(masked_array.mask.astype(bool))
 
         # Get the number of valid pixels using Advanced Boolean array indexing
@@ -52,9 +45,6 @@ def block_has_data(band_arrays: MaskedArray, tile_id) -> bool:
         data_pixels = msk[msk].size
 
         size += data_pixels
-        LOGGER.debug(
-            f"Block of tile {tile_id}, band {i+1} has {data_pixels} data pixels"
-        )
     return band_arrays.shape[1] > 0 and band_arrays.shape[2] > 0 and size != 0
 
 
@@ -64,9 +54,6 @@ def calc(array: MaskedArray, dst_window: str, calc, count, tile_id) -> MaskedArr
         # Assign a variable name to each band
         band_names = ", ".join(enumerate_bands(len(array)))
         funcstr = f"def f({band_names}) -> MaskedArray:\n    return {calc}"
-        LOGGER.debug(
-            f"Apply function {funcstr} on block {dst_window} of tile {tile_id}"
-        )
         exec(funcstr, globals())
         array = f(*array)  # type: ignore # noqa: F821
 
@@ -78,8 +65,4 @@ def calc(array: MaskedArray, dst_window: str, calc, count, tile_id) -> MaskedArr
                 raise RuntimeError(
                     "Output band count does not match desired count. Calc function must be wrong."
                 )
-    else:
-        LOGGER.debug(
-            f"No user defined formula provided. Skip calculating values for {dst_window} of tile {tile_id}"
-        )
     return array

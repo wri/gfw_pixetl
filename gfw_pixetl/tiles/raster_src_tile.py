@@ -319,7 +319,6 @@ class RasterSrcTile(Tile):
         first_window = True
         # Bytes this process currently has reserved for the executing window.
         window_reserved = 0
-        dispatch_started = perf_counter()
         # Same for every window of this tile (see _window_reservation_bytes():
         # it's derived from this tile's dtype/band count/target, none of
         # which vary window to window), computed once rather than
@@ -357,20 +356,9 @@ class RasterSrcTile(Tile):
                             f"Window worker for tile {self.tile_id}", worker.exitcode
                         )
 
-                window = windows[window_index]
                 if window_reserved:
                     MEMORY_ADMISSION.release_window(window_reserved)
                     window_reserved = 0
-
-                dispatch_seconds = perf_counter() - dispatch_started
-                LOGGER.debug(
-                    "PERF window_dispatch "
-                    f"tile={self.tile_id} window={window_index + 1}/{len(windows)} "
-                    f"col_off={int(window.col_off)} row_off={int(window.row_off)} "
-                    f"width={int(window.width)} height={int(window.height)} "
-                    f"elapsed_s={dispatch_seconds:.3f}"
-                )
-                dispatch_started = perf_counter()
 
                 if kind == "error":
                     command_queue.put("stop")
@@ -426,7 +414,6 @@ class RasterSrcTile(Tile):
         # Create and close all GDAL-backed objects in the child process.  The
         # persistent worker calls this repeatedly, then exits after the tile so
         # native allocations are still bounded by one tile lifetime.
-        child_started = perf_counter()
         setup_started = perf_counter()
         src, vrt = self._src_to_vrt()
         setup_seconds = perf_counter() - setup_started
@@ -446,25 +433,17 @@ class RasterSrcTile(Tile):
                 if dst_format != self.default_format
             ]
 
-            transform_started = perf_counter()
-            result = transform(
+            # transform() logs the window's single PERF record, including the
+            # source setup time measured here.
+            return transform(
                 self.tile_id,
                 window,
                 layer,
                 source,
                 destination,
                 additional_destinations=additional_destinations,
+                setup_seconds=setup_seconds,
             )
-            transform_seconds = perf_counter() - transform_started
-            LOGGER.debug(
-                "PERF window_child "
-                f"tile={self.tile_id} col_off={int(window.col_off)} "
-                f"row_off={int(window.row_off)} width={int(window.width)} "
-                f"height={int(window.height)} setup_s={setup_seconds:.3f} "
-                f"transform_s={transform_seconds:.3f} "
-                f"total_s={perf_counter() - child_started:.3f}"
-            )
-            return result
         finally:
             vrt.close()
             src.close()

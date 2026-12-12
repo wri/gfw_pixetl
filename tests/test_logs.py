@@ -57,19 +57,6 @@ def test_setup_logging_quiets_noisy_third_party_loggers():
         assert logging.getLogger(name).level == logging.WARNING
 
 
-def test_pixetl_modules_log_debug_outside_production(monkeypatch):
-    import gfw_pixetl.logs as logs
-
-    monkeypatch.setattr(logs, "ENV", "staging")
-    setup_logging("INFO")
-    assert logging.getLogger("gfw_pixetl.tiles").getEffectiveLevel() == logging.DEBUG
-    assert logging.getLogger("boto3").getEffectiveLevel() == logging.WARNING
-
-    monkeypatch.setattr(logs, "ENV", "production")
-    setup_logging("INFO")
-    assert logging.getLogger("gfw_pixetl.tiles").getEffectiveLevel() == logging.INFO
-
-
 def test_pixetl_prep_configures_logging(monkeypatch):
     import gfw_pixetl.pixetl_prep as prep
 
@@ -83,3 +70,21 @@ def test_pixetl_prep_configures_logging(monkeypatch):
 
     assert result.exit_code == 0, result.output
     setup.assert_called_once()
+
+
+def test_pixetl_loggers_follow_root_level_unless_configured(monkeypatch):
+    monkeypatch.delenv("PIXETL_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("ENV", "dev")  # no longer implies DEBUG
+    setup_logging("INFO")
+    assert logging.getLogger("gfw_pixetl").level == logging.NOTSET
+    assert logging.getLogger("gfw_pixetl.tiles").getEffectiveLevel() == logging.INFO
+    assert logging.getLogger("boto3").getEffectiveLevel() == logging.WARNING
+
+    monkeypatch.setenv("PIXETL_LOG_LEVEL", "debug")
+    setup_logging("INFO")
+    assert logging.getLogger("gfw_pixetl.tiles").isEnabledFor(logging.DEBUG)
+    assert not logging.getLogger("rasterio").isEnabledFor(logging.DEBUG)
+
+    monkeypatch.setenv("PIXETL_LOG_LEVEL", "chatty")
+    setup_logging("INFO")
+    assert logging.getLogger("gfw_pixetl").level == logging.NOTSET
