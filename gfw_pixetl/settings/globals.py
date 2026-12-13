@@ -227,8 +227,14 @@ class Globals(EnvSettings):
         "adjustment -- not yet validated against a live run.",
     )
     download_workers: PositiveInt = Field(
-        8,
-        description="Maximum number of source files to download concurrently.",
+        32,
+        description=(
+            "Maximum number of source files to download concurrently. "
+            "Downloads wait on the network, not the CPU, and each file is a "
+            "single stream (one connection per GCS file), so more streams in "
+            "parallel use more of the instance's bandwidth. Raster source "
+            "downloads only; vector database work uses DB_FETCH_WORKERS."
+        ),
     )
     upload_workers: PositiveInt = Field(
         8,

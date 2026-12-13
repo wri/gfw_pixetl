@@ -89,7 +89,7 @@ def test_memory_admission_defaults():
 
 def test_download_workers_default_and_env_override(monkeypatch):
     monkeypatch.delenv("DOWNLOAD_WORKERS", raising=False)
-    assert Globals().download_workers == 8
+    assert Globals().download_workers == 32
 
     monkeypatch.setenv("DOWNLOAD_WORKERS", "12")
     assert Globals().download_workers == 12
