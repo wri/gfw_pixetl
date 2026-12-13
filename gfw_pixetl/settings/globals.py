@@ -95,6 +95,33 @@ def default_process_worker_count(allocated_vcpus: Optional[int] = None) -> int:
     return cores
 
 
+def default_gdal_threads_per_tile(
+    workers: int,
+    allocated_vcpus: Optional[int] = None,
+    max_threads: int = 4,
+) -> int:
+    """Return how many GDAL threads each raster tile worker should use.
+
+    Spreads the job's vCPUs over the tile workers that run at once:
+    round(vCPUs / workers), between 1 and *max_threads*. With the default
+    of one worker per physical core this gives one thread per vCPU
+    overall: 2 per tile on x86 with two SMT threads per core (the second
+    thread uses the core's otherwise idle sibling), 1 on Graviton, which
+    has no SMT, so cores are not oversubscribed. When a job has fewer
+    tiles than cores, the worker count drops to the tile count and each
+    tile gets more threads (up to *max_threads*), using cores that would
+    otherwise sit idle.
+
+    The vCPUs are the CPUs available to this process, capped by
+    *allocated_vcpus* when the job's allocation is known (see
+    default_process_worker_count for why that matters on AWS Batch).
+    """
+    vcpus = available_cpu_count()
+    if allocated_vcpus:
+        vcpus = min(vcpus, allocated_vcpus)
+    return max(1, min(max_threads, round(vcpus / max(workers, 1))))
+
+
 class Secret:
     """Holds a string value that should not be revealed in tracebacks etc.
 
@@ -167,8 +194,8 @@ class Globals(EnvSettings):
         "safety net: the rerun starts from scratch and waits for admission "
         "like any other window. 0 disables it.",
     )
-    raster_tile_gdal_threads: PositiveInt = Field(
-        2,
+    raster_tile_gdal_threads: Optional[PositiveInt] = Field(
+        None,
         description="GDAL threads each raster tile's window worker uses: "
         "the warp's NUM_THREADS option and GDAL_NUM_THREADS, which also "
         "covers GeoTIFF compression and decompression. Windows within a "
@@ -176,7 +203,18 @@ class Globals(EnvSettings):
         "each window. Threads share the window's buffers and the process's "
         "block cache (raster_gdal_cachemax_mb), so window reservations are "
         "unchanged; see MALLOC_ARENA_MAX in the Dockerfile for the "
-        "allocator side. 1 restores single-threaded GDAL.",
+        "allocator side. Unset (the default) spreads the job's vCPUs over "
+        "the tile workers (see default_gdal_threads_per_tile): 2 on x86 "
+        "with SMT at the default worker count, 1 on Graviton, more when "
+        "there are fewer tiles than cores, up to "
+        "raster_tile_gdal_threads_max. Set it to fix the count; 1 restores "
+        "single-threaded GDAL.",
+    )
+    raster_tile_gdal_threads_max: PositiveInt = Field(
+        4,
+        description="Upper bound on the automatic raster_tile_gdal_threads. "
+        "Warps and GeoTIFF compression gain less from each extra thread, "
+        "and each adds a little memory for its own buffers.",
     )
     raster_gdal_cachemax_mb: PositiveInt = Field(
         4096,

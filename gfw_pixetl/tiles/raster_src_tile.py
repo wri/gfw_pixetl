@@ -29,7 +29,7 @@ from gfw_pixetl.models.enums import DstFormat
 from gfw_pixetl.models.named_tuples import InputBandElement
 from gfw_pixetl.models.types import Bounds
 from gfw_pixetl.settings.gdal import GDAL_ENV
-from gfw_pixetl.settings.globals import GLOBALS
+from gfw_pixetl.settings.globals import GLOBALS, default_gdal_threads_per_tile
 from gfw_pixetl.sources import RasterSource
 from gfw_pixetl.tiles import Tile
 from gfw_pixetl.tiles.utils.named_tuples import Destination, Layer, Source
@@ -96,6 +96,17 @@ class RasterSrcTile(Tile):
         # setting from raster_window_target_mb, and the reasoning behind
         # its current value.
         self.gdal_cachemax_mb: int = GLOBALS.raster_gdal_cachemax_mb
+        # RasterPipe sets this from the transform stage's actual worker
+        # count before transforming; this default assumes the full
+        # PROCESS_WORKERS for tiles used outside the pipe.
+        self.gdal_threads: int = (
+            GLOBALS.raster_tile_gdal_threads
+            or default_gdal_threads_per_tile(
+                GLOBALS.process_workers,
+                GLOBALS.allocated_vcpus,
+                GLOBALS.raster_tile_gdal_threads_max,
+            )
+        )
 
     @lazy_property
     def src(self) -> RasterSource:
@@ -275,7 +286,7 @@ class RasterSrcTile(Tile):
                 resampling=self.layer.resampling,
                 # Split each warp chunk's rows across threads sharing the same
                 # buffers (memory stays within warp_mem_limit).
-                NUM_THREADS=str(GLOBALS.raster_tile_gdal_threads),
+                NUM_THREADS=str(self.gdal_threads),
             )
 
         return src, vrt
@@ -463,7 +474,7 @@ class RasterSrcTile(Tile):
         """
         return {
             **gdal_cachemax_env(self.gdal_cachemax_mb),
-            "GDAL_NUM_THREADS": str(GLOBALS.raster_tile_gdal_threads),
+            "GDAL_NUM_THREADS": str(self.gdal_threads),
         }
 
     def _direct_output_formats(self) -> Tuple[str, ...]:

@@ -6,6 +6,7 @@ from gfw_pixetl.settings.globals import (
     Globals,
     available_cpu_count,
     available_physical_core_count,
+    default_gdal_threads_per_tile,
     default_process_worker_count,
 )
 
@@ -145,3 +146,41 @@ def test_allocated_vcpus_env(monkeypatch):
 
     monkeypatch.setenv("PROCESS_WORKERS", "10")  # explicit setting wins
     assert Globals().process_workers == 10
+
+
+@pytest.mark.parametrize(
+    "logical,workers,allocated,expected",
+    [
+        (96, 48, None, 2),  # x86 SMT, one worker per core: use the siblings
+        (64, 64, None, 1),  # Graviton, one worker per core: no oversubscription
+        (96, 96, None, 1),  # PROCESS_WORKERS set to every vCPU
+        (96, 20, None, 4),  # fewer tiles than cores: more threads, capped
+        (96, 40, None, 2),  # 2.4 rounds to 2
+        (96, 4, 8, 2),  # small job packed onto a large host: its share only
+        (96, 1, 1, 1),  # never below one thread
+    ],
+)
+def test_default_gdal_threads_per_tile(
+    monkeypatch, logical, workers, allocated, expected
+):
+    monkeypatch.setattr(
+        "gfw_pixetl.settings.globals.available_cpu_count", lambda: logical
+    )
+    assert default_gdal_threads_per_tile(workers, allocated) == expected
+
+
+def test_default_gdal_threads_per_tile_respects_max(monkeypatch):
+    monkeypatch.setattr("gfw_pixetl.settings.globals.available_cpu_count", lambda: 96)
+    assert default_gdal_threads_per_tile(8, max_threads=6) == 6
+    assert default_gdal_threads_per_tile(8, max_threads=2) == 2
+
+
+def test_raster_tile_gdal_threads_default_and_env_override(monkeypatch):
+    monkeypatch.delenv("RASTER_TILE_GDAL_THREADS", raising=False)
+    monkeypatch.delenv("RASTER_TILE_GDAL_THREADS_MAX", raising=False)
+    config = Globals()
+    assert config.raster_tile_gdal_threads is None
+    assert config.raster_tile_gdal_threads_max == 4
+
+    monkeypatch.setenv("RASTER_TILE_GDAL_THREADS", "3")
+    assert Globals().raster_tile_gdal_threads == 3
