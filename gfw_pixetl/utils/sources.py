@@ -101,6 +101,7 @@ def get_file_list_from_cloud_folder(
 
 
 def get_shape_path_pairs_under_directory(dir_path: str) -> List[ShapePathPair]:
+    started = time.monotonic()
     path_obj = Path(dir_path)
     path_list = list(path_obj.rglob("*.tif"))
 
@@ -114,10 +115,17 @@ def get_shape_path_pairs_under_directory(dir_path: str) -> List[ShapePathPair]:
         tiles, DstFormat(GLOBALS.default_dst_format)
     )
 
-    return [
+    pairs = [
         (shape(feature["geometry"]), feature["properties"]["name"])
         for feature in fc["features"]
     ]
+    # This opens every source file in turn. Together with download_sources()
+    # it makes up the start-up before any tile is processed.
+    LOGGER.info(
+        f"Read footprints of {len(path_list)} source files in {dir_path} "
+        f"in {time.monotonic() - started:.1f}s"
+    )
+    return pairs
 
 
 def download_source_file(args: Tuple[str, str]) -> Path:
@@ -207,15 +215,20 @@ def download_sources(source_uris: List[str], work_dir: str) -> List[str]:
                 executor.submit(download_source_file, file_uri)
                 for file_uri in file_uris
             ]
+            total_bytes = 0
             for future in as_completed(futures):
                 file_path = future.result()
                 assert os.path.exists(
                     file_path
                 ), f"In download_sources. {file_path} does not exist!"
+                total_bytes += os.path.getsize(file_path)
 
+        elapsed = time.monotonic() - started
         LOGGER.info(
-            f"Downloaded {len(file_uris)} source files in "
-            f"{time.monotonic() - started:.1f}s"
+            f"Downloaded {len(file_uris)} source files "
+            f"({total_bytes / 1e9:.2f} GB) in {elapsed:.1f}s "
+            f"({total_bytes / 1e6 / max(elapsed, 1e-6):.0f} MB/s) "
+            f"with {download_workers} concurrent workers"
         )
 
     return local_source_uris
