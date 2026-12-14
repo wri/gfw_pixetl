@@ -23,7 +23,9 @@ import dataclasses
 import json
 import multiprocessing as mp
 import os
+import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
@@ -32,8 +34,34 @@ from gfw_pixetl.telemetry import CGROUP_ROOT, read_cgroup_memory
 
 LOGGER = get_module_logger(__name__)
 
-STATUS_PATH = "/tmp/pixetl-memory-admission.json"
+STATUS_PATH_ENV = "PIXETL_ADMISSION_STATUS_PATH"
 GIB = 1024**3
+
+
+def _status_path() -> str:
+    """Return this run's admission status file, choosing one if needed.
+
+    The first process to import this module (pixetl's main process)
+    picks a path unique to the run and publishes it in the environment,
+    so the spawned workers and the telemetry subprocess it starts later
+    use the same file. A fixed name would be shared by every pixetl job
+    that sees the same /tmp: on Batch the Data API mounts the host's
+    /tmp into each container, so jobs packed onto one instance would
+    overwrite each other's status. PIDs cannot tell them apart either,
+    as each container has its own PID namespace.
+    """
+    path = os.environ.get(STATUS_PATH_ENV)
+    if not path:
+        token = os.environ.get("AWS_BATCH_JOB_ID") or uuid.uuid4().hex
+        token = token.replace(os.sep, "_")
+        path = os.path.join(
+            tempfile.gettempdir(), f"pixetl-memory-admission-{token}.json"
+        )
+        os.environ[STATUS_PATH_ENV] = path
+    return path
+
+
+STATUS_PATH = _status_path()
 
 # Keep shared primitives compatible with the worker start method.
 _MP_CONTEXT = mp.get_context("spawn")
@@ -628,6 +656,14 @@ class MemoryAdmissionController:
 
 
 MEMORY_ADMISSION = MemoryAdmissionController()
+
+
+def remove_status_file(path: str = STATUS_PATH) -> None:
+    """Delete this run's status file; call once the run is over."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def read_admission_status(path: str = STATUS_PATH) -> Dict[str, object]:

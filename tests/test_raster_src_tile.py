@@ -395,3 +395,85 @@ def test_tile_is_rerun_when_window_worker_is_killed(LAYER, monkeypatch):
     outcomes[:] = [SubprocessKilledError("killed by SIGKILL")] * 2
     with pytest.raises(SubprocessKilledError):
         tile._process_windows_with_kill_retries()
+
+
+def _gdal_cache_max_bytes():
+    """GDAL's current block-cache limit, from the libgdal rasterio loaded."""
+    import ctypes
+    import glob
+
+    libdir = os.path.join(os.path.dirname(rasterio.__file__), "..", "rasterio.libs")
+    candidates = glob.glob(os.path.join(libdir, "libgdal*.so*"))
+    if not candidates:
+        pytest.skip("rasterio's bundled libgdal not found")
+    gdal = ctypes.CDLL(candidates[0])
+    gdal.GDALGetCacheMax64.restype = ctypes.c_int64
+    return gdal.GDALGetCacheMax64()
+
+
+def test_gdal_cachemax_env_is_in_bytes():
+    from gfw_pixetl.utils.gdal import gdal_cachemax_env
+
+    assert gdal_cachemax_env(None) == {}
+    assert gdal_cachemax_env(512) == {"GDAL_CACHEMAX": 512 * 1024 * 1024}
+    with rasterio.Env(**gdal_cachemax_env(512)):
+        assert _gdal_cache_max_bytes() == 512 * 1024 * 1024
+
+
+def test_window_work_runs_under_the_cache_bound(LAYER, monkeypatch):
+    import gfw_pixetl.tiles.raster_src_tile as raster_src_tile
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    tile.gdal_cachemax_mb = 768
+    window = tile.windows()[0]
+    seen = {}
+
+    def fake_transform(*args, **kwargs):
+        seen["cache"] = _gdal_cache_max_bytes()
+
+    monkeypatch.setattr(raster_src_tile, "transform", fake_transform)
+    tile._transform_window_in_current_process(window)
+
+    assert seen["cache"] == 768 * 1024 * 1024
+
+
+def test_window_worker_uses_configured_gdal_threads(LAYER, monkeypatch):
+    import gfw_pixetl.tiles.raster_src_tile as raster_src_tile
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", 3)
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    window = tile.windows()[0]
+
+    src, vrt = tile._src_to_vrt()
+    try:
+        assert vrt.warp_extras["NUM_THREADS"] == "3"
+    finally:
+        vrt.close()
+        src.close()
+
+    seen = {}
+
+    def fake_transform(*args, **kwargs):
+        seen["threads"] = rasterio.env.getenv().get("GDAL_NUM_THREADS")
+
+    monkeypatch.setattr(raster_src_tile, "transform", fake_transform)
+    tile._transform_window_in_current_process(window)
+    assert seen["threads"] == "3"
+
+
+def test_threaded_transform_matches_single_threaded(LAYER, monkeypatch):
+    # Same pixels whichever thread count GDAL uses.
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    outputs = {}
+    for threads in (1, 2):
+        monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", threads)
+        tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+        for window in tile.windows():
+            tile._transform_window_in_current_process(window)
+        with rasterio.open(tile.get_local_dst_uri(tile.default_format)) as dst:
+            outputs[threads] = dst.read()
+        tile.remove_work_dir()
+
+    np.testing.assert_array_equal(outputs[1], outputs[2])

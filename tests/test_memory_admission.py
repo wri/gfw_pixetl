@@ -1,3 +1,4 @@
+import os
 import threading
 import time
 
@@ -292,3 +293,36 @@ def test_unavailable_cgroup_admits_and_warns_once(tmp_path, monkeypatch, caplog)
         assert controller.try_acquire_stats("a", GIB)
 
     assert sum("Memory admission unavailable" in r.message for r in caplog.records) == 1
+
+
+def test_status_path_is_unique_per_run_and_shared_with_children(monkeypatch, tmp_path):
+    from gfw_pixetl import memory_admission
+
+    monkeypatch.setattr(memory_admission.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    # A Batch job: named after the job, published for child processes.
+    monkeypatch.delenv(memory_admission.STATUS_PATH_ENV, raising=False)
+    monkeypatch.setenv("AWS_BATCH_JOB_ID", "1234-abcd:7")
+    path = memory_admission._status_path()
+    assert path == str(tmp_path / "pixetl-memory-admission-1234-abcd:7.json")
+    assert os.environ[memory_admission.STATUS_PATH_ENV] == path
+    # A child process inherits the published path.
+    monkeypatch.setenv("AWS_BATCH_JOB_ID", "something-else")
+    assert memory_admission._status_path() == path
+
+    # Outside Batch: a random name, different for each run.
+    monkeypatch.delenv("AWS_BATCH_JOB_ID")
+    monkeypatch.delenv(memory_admission.STATUS_PATH_ENV)
+    first = memory_admission._status_path()
+    monkeypatch.delenv(memory_admission.STATUS_PATH_ENV)
+    assert memory_admission._status_path() != first
+
+
+def test_remove_status_file(tmp_path):
+    from gfw_pixetl.memory_admission import remove_status_file
+
+    status = tmp_path / "status.json"
+    status.write_text("{}")
+    remove_status_file(str(status))
+    assert not status.exists()
+    remove_status_file(str(status))  # already gone: no error

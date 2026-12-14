@@ -13,6 +13,7 @@ from gfw_pixetl import get_module_logger
 from gfw_pixetl.layers import Layer, layer_factory
 from gfw_pixetl.logo import logo
 from gfw_pixetl.logs import setup_logging
+from gfw_pixetl.memory_admission import remove_status_file
 from gfw_pixetl.models.pydantic import LayerModel
 from gfw_pixetl.pipes import Pipe, pipe_factory
 from gfw_pixetl.settings.gdal import (  # noqa: F401, import vars to assure they are initialize right in the beginning
@@ -177,6 +178,8 @@ def main() -> None:
         cli()
     finally:
         reporter.stop()
+        # After the reporter, which reads it; the file is per run.
+        remove_status_file()
         signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
         for handler in getLogger().handlers:

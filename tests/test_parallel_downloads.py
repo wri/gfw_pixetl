@@ -117,3 +117,28 @@ def test_transient_download_error_classification():
     )
     assert not _is_transient_download_error(missing)
     assert not _is_transient_download_error(FileNotFoundError("local path"))
+
+
+def test_download_sources_logs_volume_and_throughput(work_dir, caplog):
+    files = [f"/vsigs/bucket/file-{i}.tif" for i in range(3)]
+
+    def fake_download(args):
+        remote, basedir = args
+        path = Path(basedir) / Path(remote).name
+        path.write_bytes(b"x" * 1000)
+        return path
+
+    with (
+        patch("gfw_pixetl.utils.sources.get_gs_files", return_value=files),
+        patch(
+            "gfw_pixetl.utils.sources.download_source_file", side_effect=fake_download
+        ),
+        patch.object(GLOBALS, "download_workers", 2),
+        caplog.at_level("INFO", logger="gfw_pixetl.utils.sources"),
+    ):
+        download_sources(["gs://bucket/prefix/"], work_dir)
+
+    (line,) = [r.getMessage() for r in caplog.records if "Downloaded" in r.getMessage()]
+    assert "Downloaded 3 source files (0.00 GB)" in line
+    assert "MB/s" in line
+    assert "with 2 concurrent workers" in line

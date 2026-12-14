@@ -1,3 +1,4 @@
+import threading
 from typing import List, Sequence
 
 from google.auth.exceptions import DefaultCredentialsError
@@ -6,18 +7,34 @@ from retrying import retry
 
 from gfw_pixetl.errors import MissingGCSKeyError, retry_if_missing_gcs_key_error
 
+_THREAD_LOCAL = threading.local()
+
+
+def _thread_storage_client() -> storage.Client:
+    """Return this thread's GCS client, creating it on first use.
+
+    Source downloads run on a thread pool, one file per call. Creating a
+    client per file means loading credentials and opening a new HTTP
+    session every time; reusing one per thread keeps its connection pool.
+    Clients are not shared between threads, since their HTTP sessions
+    are not guaranteed to be thread-safe.
+    """
+    client = getattr(_THREAD_LOCAL, "storage_client", None)
+    if client is None:
+        try:
+            client = storage.Client()
+        except DefaultCredentialsError:
+            raise MissingGCSKeyError()
+        _THREAD_LOCAL.storage_client = client
+    return client
+
 
 @retry(
     retry_on_exception=retry_if_missing_gcs_key_error,
     stop_max_attempt_number=2,
 )
 def download_gcs(bucket: str, key: str, dst: str) -> None:
-
-    try:
-        storage_client = storage.Client()
-    except DefaultCredentialsError:
-        raise MissingGCSKeyError()
-
+    storage_client = _thread_storage_client()
     gs_bucket = storage_client.bucket(bucket)
     blob = gs_bucket.blob(key)
     blob.download_to_filename(dst)

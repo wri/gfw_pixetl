@@ -30,10 +30,8 @@ This version adds two things:
 import logging
 import multiprocessing as mp
 import os
-import sys
 import threading
 import time
-import traceback
 from collections.abc import Iterable
 from multiprocessing.context import SpawnProcess
 from multiprocessing.process import BaseProcess
@@ -54,48 +52,26 @@ _MP_CONTEXT = mp.get_context("spawn")
 
 
 def _log_live_threads(kind, target):
-    """Log other live threads when a worker is started (DEBUG diagnostics).
+    """Log the names of other live threads when a worker is started.
 
-    Workers are spawned, so these threads are not copied into them; the
-    record only helps explain unexpected threads in the parent.
+    DEBUG diagnostics only. Workers are spawned, so these threads are
+    not copied into them; the record only helps explain unexpected
+    threads in the parent. Names only: full stacks for every thread at
+    every worker start made this one of the largest sources of log
+    volume.
     """
     if not LOGGER.isEnabledFor(logging.DEBUG):
         return
-    threads = threading.enumerate()
-    if len(threads) <= 1:
-        return
-
     current_ident = threading.get_ident()
-    frames = sys._current_frames()
-    details = []
-
-    for thread in threads:
-        if thread.ident == current_ident:
-            continue
-
-        frame = frames.get(thread.ident)
-        stack = (
-            "".join(traceback.format_stack(frame)).strip()
-            if frame is not None
-            else "<stack unavailable>"
-        )
-        details.append(
-            {
-                "name": thread.name,
-                "ident": thread.ident,
-                "daemon": thread.daemon,
-                "stack": stack,
-            }
-        )
-
+    others = [t.name for t in threading.enumerate() if t.ident != current_ident]
+    if not others:
+        return
     LOGGER.debug(
-        "Live threads at worker start: kind=%s target=%s pid=%d "
-        "current_thread=%s non_current_threads=%r",
+        "Live threads at worker start: kind=%s target=%s pid=%d threads=%s",
         kind,
         target,
         os.getpid(),
-        threading.current_thread().name,
-        details,
+        ",".join(others),
     )
 
 

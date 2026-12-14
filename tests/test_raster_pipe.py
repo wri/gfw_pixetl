@@ -237,3 +237,25 @@ def _get_subset_tiles() -> Set[RasterSrcTile]:
             tiles.add(RasterSrcTile(tile_id=tile_id, grid=pipe.grid, layer=layer))
 
     return tiles
+
+
+def test_transform_sets_the_pipe_gdal_threads_on_each_tile(PIPE_10x10):
+    with mock.patch.object(RasterSrcTile, "transform", return_value=True):
+        tiles = list(PIPE_10x10.transform(_get_subset_tiles(), None, 3))
+    assert tiles and all(tile.gdal_threads == 3 for tile in tiles)
+
+
+def test_gdal_threads_per_tile_follows_workers_unless_set(monkeypatch):
+    from gfw_pixetl.pipes.raster_pipe import RasterPipe
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    monkeypatch.setattr("gfw_pixetl.settings.globals.available_cpu_count", lambda: 96)
+    monkeypatch.setattr(GLOBALS, "allocated_vcpus", None)
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", None)
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads_max", 4)
+    assert RasterPipe._gdal_threads_per_tile(48) == 2
+    assert RasterPipe._gdal_threads_per_tile(96) == 1
+    assert RasterPipe._gdal_threads_per_tile(10) == 4
+
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", 1)
+    assert RasterPipe._gdal_threads_per_tile(10) == 1

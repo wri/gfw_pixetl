@@ -5,7 +5,7 @@ import traceback
 from math import floor, sqrt
 from pathlib import Path
 from time import perf_counter
-from typing import Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import rasterio
@@ -29,13 +29,13 @@ from gfw_pixetl.models.enums import DstFormat
 from gfw_pixetl.models.named_tuples import InputBandElement
 from gfw_pixetl.models.types import Bounds
 from gfw_pixetl.settings.gdal import GDAL_ENV
-from gfw_pixetl.settings.globals import GLOBALS
+from gfw_pixetl.settings.globals import GLOBALS, default_gdal_threads_per_tile
 from gfw_pixetl.sources import RasterSource
 from gfw_pixetl.tiles import Tile
 from gfw_pixetl.tiles.utils.named_tuples import Destination, Layer, Source
 from gfw_pixetl.tiles.utils.transform import transform
 from gfw_pixetl.utils import snapped_window
-from gfw_pixetl.utils.gdal import create_multiband_vrt
+from gfw_pixetl.utils.gdal import create_multiband_vrt, gdal_cachemax_env
 from gfw_pixetl.utils.utils import create_empty_file, fetch_metadata
 
 LOGGER = get_module_logger(__name__)
@@ -96,6 +96,17 @@ class RasterSrcTile(Tile):
         # setting from raster_window_target_mb, and the reasoning behind
         # its current value.
         self.gdal_cachemax_mb: int = GLOBALS.raster_gdal_cachemax_mb
+        # RasterPipe sets this from the transform stage's actual worker
+        # count before transforming; this default assumes the full
+        # PROCESS_WORKERS for tiles used outside the pipe.
+        self.gdal_threads: int = (
+            GLOBALS.raster_tile_gdal_threads
+            or default_gdal_threads_per_tile(
+                GLOBALS.process_workers,
+                GLOBALS.allocated_vcpus,
+                GLOBALS.raster_tile_gdal_threads_max,
+            )
+        )
 
     @lazy_property
     def src(self) -> RasterSource:
@@ -248,12 +259,10 @@ class RasterSrcTile(Tile):
         chunk_size = _gdal_cache_size(self._block_byte_size(), self._max_blocks)
         with rasterio.Env(
             **GDAL_ENV,
-            # A real int, not routed through GDAL_ENV's stringified dict --
-            # rasterio.Env(**kwargs) requires an int for this specific
-            # option (see just_copy_geotiff(), which hit the same
-            # requirement first). Bounds the general block cache; VSI
-            # /curl caching below is sized separately, per-file.
-            GDAL_CACHEMAX=self.gdal_cachemax_mb,
+            # Bounds the general block cache (in bytes; see
+            # gdal_cachemax_env()). VSI/curl caching below is sized
+            # separately, per-file.
+            **gdal_cachemax_env(self.gdal_cachemax_mb),
             VSI_CACHE_SIZE=chunk_size,  # Cache size for current file.
             CPL_VSIL_CURL_CHUNK_SIZE=chunk_size,  # Chunk size for partial downloads
         ):
@@ -275,6 +284,9 @@ class RasterSrcTile(Tile):
                 # not by how many other workers happen to exist.
                 warp_mem_limit=GLOBALS.raster_window_target_mb,
                 resampling=self.layer.resampling,
+                # Split each warp chunk's rows across threads sharing the same
+                # buffers (memory stays within warp_mem_limit).
+                NUM_THREADS=str(self.gdal_threads),
             )
 
         return src, vrt
@@ -319,7 +331,6 @@ class RasterSrcTile(Tile):
         first_window = True
         # Bytes this process currently has reserved for the executing window.
         window_reserved = 0
-        dispatch_started = perf_counter()
         # Same for every window of this tile (see _window_reservation_bytes():
         # it's derived from this tile's dtype/band count/target, none of
         # which vary window to window), computed once rather than
@@ -357,20 +368,9 @@ class RasterSrcTile(Tile):
                             f"Window worker for tile {self.tile_id}", worker.exitcode
                         )
 
-                window = windows[window_index]
                 if window_reserved:
                     MEMORY_ADMISSION.release_window(window_reserved)
                     window_reserved = 0
-
-                dispatch_seconds = perf_counter() - dispatch_started
-                LOGGER.debug(
-                    "PERF window_dispatch "
-                    f"tile={self.tile_id} window={window_index + 1}/{len(windows)} "
-                    f"col_off={int(window.col_off)} row_off={int(window.row_off)} "
-                    f"width={int(window.width)} height={int(window.height)} "
-                    f"elapsed_s={dispatch_seconds:.3f}"
-                )
-                dispatch_started = perf_counter()
 
                 if kind == "error":
                     command_queue.put("stop")
@@ -426,7 +426,6 @@ class RasterSrcTile(Tile):
         # Create and close all GDAL-backed objects in the child process.  The
         # persistent worker calls this repeatedly, then exits after the tile so
         # native allocations are still bounded by one tile lifetime.
-        child_started = perf_counter()
         setup_started = perf_counter()
         src, vrt = self._src_to_vrt()
         setup_seconds = perf_counter() - setup_started
@@ -446,28 +445,37 @@ class RasterSrcTile(Tile):
                 if dst_format != self.default_format
             ]
 
-            transform_started = perf_counter()
-            result = transform(
-                self.tile_id,
-                window,
-                layer,
-                source,
-                destination,
-                additional_destinations=additional_destinations,
-            )
-            transform_seconds = perf_counter() - transform_started
-            LOGGER.debug(
-                "PERF window_child "
-                f"tile={self.tile_id} col_off={int(window.col_off)} "
-                f"row_off={int(window.row_off)} width={int(window.width)} "
-                f"height={int(window.height)} setup_s={setup_seconds:.3f} "
-                f"transform_s={transform_seconds:.3f} "
-                f"total_s={perf_counter() - child_started:.3f}"
-            )
-            return result
+            # The window's reads, warps and writes happen here, after
+            # _src_to_vrt()'s Env has exited, so the cache bound has to be in
+            # force here too. Otherwise GDAL uses its default of 5% of host
+            # RAM per process.
+            with rasterio.Env(**self._window_gdal_env()):
+                # transform() logs the window's single PERF record, including
+                # the source setup time measured here.
+                return transform(
+                    self.tile_id,
+                    window,
+                    layer,
+                    source,
+                    destination,
+                    additional_destinations=additional_destinations,
+                    setup_seconds=setup_seconds,
+                )
         finally:
             vrt.close()
             src.close()
+
+    def _window_gdal_env(self) -> Dict[str, Any]:
+        """GDAL settings in force while a window is read, warped and written.
+
+        GDAL_NUM_THREADS lets GeoTIFF compress (and decompress) blocks
+        on several threads; the warp's own thread count is set on the
+        VRT.
+        """
+        return {
+            **gdal_cachemax_env(self.gdal_cachemax_mb),
+            "GDAL_NUM_THREADS": str(self.gdal_threads),
+        }
 
     def _direct_output_formats(self) -> Tuple[str, ...]:
         """Formats raster-source windows can produce without a full-raster
@@ -498,7 +506,7 @@ class RasterSrcTile(Tile):
         """
         LOGGER.debug(f"Create local output files for tile {self.tile_id}")
         output_formats = self._direct_output_formats()
-        with rasterio.Env(**GDAL_ENV, GDAL_CACHEMAX=self.gdal_cachemax_mb):
+        with rasterio.Env(**GDAL_ENV, **gdal_cachemax_env(self.gdal_cachemax_mb)):
             # Generate windows from the default output; both profiles share the
             # same raster geometry and block dimensions.
             with rasterio.open(

@@ -5,7 +5,7 @@ from gfw_pixetl.layers import RasterSrcLayer
 from gfw_pixetl.memory_admission import GIB, MEMORY_ADMISSION, AdmissionSharedState
 from gfw_pixetl.parallelpipe import Pipeline, Stage, stage
 from gfw_pixetl.pipes import Pipe
-from gfw_pixetl.settings.globals import GLOBALS
+from gfw_pixetl.settings.globals import GLOBALS, default_gdal_threads_per_tile
 from gfw_pixetl.tiles import RasterSrcTile, Tile
 
 LOGGER = get_module_logger(__name__)
@@ -57,11 +57,32 @@ class RasterPipe(Pipe):
         # pass its shared state explicitly and bind it in each transform worker.
         admission_state = MEMORY_ADMISSION.snapshot_shared_state()
 
+        gdal_threads = self._gdal_threads_per_tile(workers)
+        LOGGER.info(
+            f"Transforming tiles with {workers} workers, "
+            f"{gdal_threads} GDAL thread(s) per tile"
+        )
+
         return (
             tiles
-            | Stage(self.transform, admission_state).setup(workers=workers)
+            | Stage(self.transform, admission_state, gdal_threads).setup(
+                workers=workers
+            )
             | self.upload_file
             | self.delete_work_dir
+        )
+
+    @staticmethod
+    def _gdal_threads_per_tile(workers: int) -> int:
+        """GDAL threads per tile for *workers* transform workers.
+
+        RASTER_TILE_GDAL_THREADS when set; otherwise the job's vCPUs
+        spread over the workers (see default_gdal_threads_per_tile).
+        """
+        return GLOBALS.raster_tile_gdal_threads or default_gdal_threads_per_tile(
+            workers,
+            GLOBALS.allocated_vcpus,
+            GLOBALS.raster_tile_gdal_threads_max,
         )
 
     def create_tiles(
@@ -100,6 +121,7 @@ class RasterPipe(Pipe):
     def transform(
         tiles: Iterator[RasterSrcTile],
         admission_state: Optional[AdmissionSharedState] = None,
+        gdal_threads: Optional[int] = None,
     ) -> Iterator[RasterSrcTile]:
         """Transform input raster to match new tile grid and projection."""
         # Bind the worker-local controller before any admission-gated work.
@@ -107,6 +129,8 @@ class RasterPipe(Pipe):
             MEMORY_ADMISSION.bind_shared_state(admission_state)
 
         for tile in tiles:
+            if gdal_threads is not None:
+                tile.gdal_threads = gdal_threads
             if tile.status == "pending":
                 with MEMORY_ADMISSION.tile_slot(tile.tile_id):
                     if not tile.transform():

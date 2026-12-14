@@ -1,7 +1,6 @@
 import os
-from typing import Optional
+from typing import List, Optional
 
-import psutil
 import pydantic
 from pydantic import Field, PositiveInt
 
@@ -12,31 +11,115 @@ from gfw_pixetl.settings.models import EnvSettings
 LOGGER = get_module_logger(__name__)
 
 
-def available_cpu_count() -> int:
-    """Return the number of logical CPUs available to this process.
+CPU_SYSFS_ROOT = "/sys/devices/system/cpu"
+
+
+def _available_cpus() -> List[int]:
+    """Return the logical CPU ids this process may run on.
 
     CPU affinity reflects container/cpuset restrictions when the
-    platform exposes it; fall back to the host-reported CPU count
-    elsewhere.
+    platform exposes it; fall back to all host CPUs elsewhere.
     """
     get_affinity = getattr(os, "sched_getaffinity", None)
     if get_affinity is not None:
         try:
-            return max(len(get_affinity(0)), 1)
+            cpus = sorted(get_affinity(0))
+            if cpus:
+                return cpus
         except OSError:
             pass
-    return max(os.cpu_count() or 1, 1)
+    return list(range(max(os.cpu_count() or 1, 1)))
 
 
-def default_process_worker_count() -> int:
+def available_cpu_count() -> int:
+    """Return the number of logical CPUs available to this process."""
+    return len(_available_cpus())
+
+
+def _read_text(path: str) -> Optional[str]:
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def available_physical_core_count(sysfs_root: str = CPU_SYSFS_ROOT) -> int:
+    """Return the number of physical cores among the CPUs available to this
+    process.
+
+    Each logical CPU's ``topology/core_cpus_list`` (or the older
+    ``thread_siblings_list``) names the logical CPUs that share its
+    physical core; counting the distinct lists over the available CPUs
+    counts cores. This gives the right answer without per-architecture
+    rules: two SMT threads per core on most x86 EC2 instances, one on
+    Graviton (no SMT), one on x86 instances launched with a single
+    thread per core, and partial cores when a cpuset grants only one
+    thread of a core.
+
+    If the topology cannot be read (some sandboxes and hypervisors do not
+    expose it), returns the logical CPU count instead.
+    """
+    cpus = _available_cpus()
+    cores = set()
+    for cpu in cpus:
+        topology = os.path.join(sysfs_root, f"cpu{cpu}", "topology")
+        siblings = _read_text(os.path.join(topology, "core_cpus_list")) or _read_text(
+            os.path.join(topology, "thread_siblings_list")
+        )
+        if siblings is None:
+            return len(cpus)
+        cores.add(siblings)
+    return max(len(cores), 1)
+
+
+def default_process_worker_count(allocated_vcpus: Optional[int] = None) -> int:
     """Return the default worker count for CPU-heavy processing.
 
-    PixETL processes are heavyweight (Python + GDAL) and do not benefit
-    from one process per SMT/logical CPU. Keep the execution ceiling at
-    half the available logical CPU count; PROCESS_WORKERS can still
-    override it.
+    One worker per physical core: pixETL processes are heavyweight
+    (Python + GDAL) and gain little from running on both SMT threads of a
+    core. PROCESS_WORKERS can still override it.
+
+    When the job's vCPU allocation is known (*allocated_vcpus*), the
+    count is capped at the physical cores that allocation amounts to on
+    this host: half of it with two SMT threads per core, all of it
+    without SMT (e.g. Graviton). On AWS Batch with EC2, a job's vCPUs are
+    a CPU share, not a hard limit, so a small job packed onto a large
+    instance still sees every core; without the cap it would start a
+    worker per core of the whole instance.
     """
-    return max(available_cpu_count() // 2, 1)
+    cores = available_physical_core_count()
+    if allocated_vcpus:
+        threads_per_core = available_cpu_count() / cores
+        cores = min(cores, max(1, round(allocated_vcpus / threads_per_core)))
+    return cores
+
+
+def default_gdal_threads_per_tile(
+    workers: int,
+    allocated_vcpus: Optional[int] = None,
+    max_threads: int = 4,
+) -> int:
+    """Return how many GDAL threads each raster tile worker should use.
+
+    Spreads the job's vCPUs over the tile workers that run at once:
+    round(vCPUs / workers), between 1 and *max_threads*. With the default
+    of one worker per physical core this gives one thread per vCPU
+    overall: 2 per tile on x86 with two SMT threads per core (the second
+    thread uses the core's otherwise idle sibling), 1 on Graviton, which
+    has no SMT, so cores are not oversubscribed. When a job has fewer
+    tiles than cores, the worker count drops to the tile count and each
+    tile gets more threads (up to *max_threads*), using cores that would
+    otherwise sit idle.
+
+    The vCPUs are the CPUs available to this process, capped by
+    *allocated_vcpus* when the job's allocation is known (see
+    default_process_worker_count for why that matters on AWS Batch).
+    """
+    vcpus = available_cpu_count()
+    if allocated_vcpus:
+        vcpus = min(vcpus, allocated_vcpus)
+    return max(1, min(max_threads, round(vcpus / max(workers, 1))))
 
 
 class Secret:
@@ -67,15 +150,20 @@ class Globals(EnvSettings):
     #####################
     # Resource management
     ######################
-    process_workers: PositiveInt = Field(
-        default_process_worker_count(),
-        description="Maximum number of local CPU-heavy worker processes. "
-        "Defaults to half the available logical CPUs to avoid oversubscribing "
-        "Python/GDAL workers on SMT-enabled hosts.",
+    allocated_vcpus: Optional[PositiveInt] = Field(
+        None,
+        description="The job's vCPU allocation, when the scheduler knows it "
+        "but cannot enforce it as a hard limit (AWS Batch on EC2 sets a CPU "
+        "share). Caps the default process_workers at the physical cores "
+        "this many vCPUs amount to on the host. Ignored when "
+        "process_workers is set.",
     )
-    max_mem: PositiveInt = Field(
-        psutil.virtual_memory()[1] / 1000000,
-        description="Max memory available to pixETL",
+    process_workers: PositiveInt = Field(
+        None,
+        description="Maximum number of local CPU-heavy worker processes. "
+        "Defaults to the number of physical cores available (one worker per "
+        "core, not per SMT thread), read from the CPU topology and capped "
+        "by allocated_vcpus when that is set.",
     )
     raster_window_target_mb: PositiveInt = Field(
         1024,
@@ -105,6 +193,28 @@ class Globals(EnvSettings):
         "over-commit. With the pipeline-wide OOM retry removed, this is the "
         "safety net: the rerun starts from scratch and waits for admission "
         "like any other window. 0 disables it.",
+    )
+    raster_tile_gdal_threads: Optional[PositiveInt] = Field(
+        None,
+        description="GDAL threads each raster tile's window worker uses: "
+        "the warp's NUM_THREADS option and GDAL_NUM_THREADS, which also "
+        "covers GeoTIFF compression and decompression. Windows within a "
+        "tile still run one after another; this parallelises the work inside "
+        "each window. Threads share the window's buffers and the process's "
+        "block cache (raster_gdal_cachemax_mb), so window reservations are "
+        "unchanged; see MALLOC_ARENA_MAX in the Dockerfile for the "
+        "allocator side. Unset (the default) spreads the job's vCPUs over "
+        "the tile workers (see default_gdal_threads_per_tile): 2 on x86 "
+        "with SMT at the default worker count, 1 on Graviton, more when "
+        "there are fewer tiles than cores, up to "
+        "raster_tile_gdal_threads_max. Set it to fix the count; 1 restores "
+        "single-threaded GDAL.",
+    )
+    raster_tile_gdal_threads_max: PositiveInt = Field(
+        4,
+        description="Upper bound on the automatic raster_tile_gdal_threads. "
+        "Warps and GeoTIFF compression gain less from each extra thread, "
+        "and each adds a little memory for its own buffers.",
     )
     raster_gdal_cachemax_mb: PositiveInt = Field(
         4096,
@@ -155,8 +265,14 @@ class Globals(EnvSettings):
         "adjustment -- not yet validated against a live run.",
     )
     download_workers: PositiveInt = Field(
-        8,
-        description="Maximum number of source files to download concurrently.",
+        32,
+        description=(
+            "Maximum number of source files to download concurrently. "
+            "Downloads wait on the network, not the CPU, and each file is a "
+            "single stream (one connection per GCS file), so more streams in "
+            "parallel use more of the instance's bandwidth. Raster source "
+            "downloads only; vector database work uses DB_FETCH_WORKERS."
+        ),
     )
     upload_workers: PositiveInt = Field(
         8,
@@ -339,15 +455,15 @@ class Globals(EnvSettings):
         description="Endpoint URL for AWS Secretsmanager Server (required for Moto)",
     )
 
+    @pydantic.validator("process_workers", pre=True, always=True)
+    def set_process_workers(cls, v, *, values, **kwargs):
+        if v is None:
+            return default_process_worker_count(values.get("allocated_vcpus"))
+        return v
+
     @pydantic.validator("db_password", pre=True, always=True)
     def hide_password(cls, v):
         return Secret(v) or None
-
-    @pydantic.validator("max_mem", pre=True, always=True)
-    def set_max_mem(cls, v, *, values, **kwargs):
-        max_mem = max(min(psutil.virtual_memory()[1] / 1000000, float(v)), 1)
-        LOGGER.info(f"Set maximum memory to {max_mem} MB")
-        return max_mem
 
 
 GLOBALS = Globals()

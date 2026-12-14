@@ -5,8 +5,6 @@ import sys
 from datetime import datetime
 from typing import Union
 
-from gfw_pixetl import ENV
-
 QUIET_LOGGERS = (
     "boto3",
     "botocore",
@@ -16,6 +14,24 @@ QUIET_LOGGERS = (
     "s3transfer",
     "urllib3",
 )
+
+
+def pixetl_log_level() -> int:
+    """Level for pixetl's own loggers, from PIXETL_LOG_LEVEL.
+
+    NOTSET (inherit the root level) when unset or not a level name.
+    Spawned workers and the telemetry subprocess inherit the variable,
+    so every process logs at the same level.
+    """
+    name = os.getenv("PIXETL_LOG_LEVEL", "").strip().upper()
+    level = logging.getLevelName(name) if name else logging.NOTSET
+    if not isinstance(level, int):
+        print(
+            f"Ignoring PIXETL_LOG_LEVEL={name!r}: not a logging level",
+            file=sys.stderr,
+        )
+        return logging.NOTSET
+    return level
 
 
 class JsonOrTextFormatter(logging.Formatter):
@@ -75,11 +91,12 @@ def setup_logging(level: Union[str, int] = "INFO") -> logging.StreamHandler:
     root.addHandler(stream)
     root.setLevel(level)
 
-    # As before structured logging, pixetl's own modules log at DEBUG
-    # outside production. Third-party libraries stay at the root level.
-    logging.getLogger("gfw_pixetl").setLevel(
-        logging.NOTSET if ENV == "production" else logging.DEBUG
-    )
+    # pixetl's own modules follow the root level (INFO) unless
+    # PIXETL_LOG_LEVEL says otherwise, e.g. PIXETL_LOG_LEVEL=DEBUG for one
+    # run. This used to be DEBUG whenever ENV was not "production", which
+    # made dev and staging logs many times larger than production's.
+    # Third-party libraries stay at the root level either way.
+    logging.getLogger("gfw_pixetl").setLevel(pixetl_log_level())
 
     # Libraries whose INFO output is per-request noise now that their
     # records reach stdout through the root logger.
