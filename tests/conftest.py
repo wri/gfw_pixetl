@@ -14,6 +14,7 @@ from sqlalchemy.sql import text
 
 from gfw_pixetl.layers import layer_factory
 from gfw_pixetl.models.pydantic import LayerModel
+from gfw_pixetl.parallelpipe import Pipeline
 from gfw_pixetl.pipes import RasterPipe
 from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.tiles import Tile
@@ -32,6 +33,28 @@ TILE_3_NAME = "world.tif"
 TILE_3_PATH = os.path.join(os.path.dirname(__file__), "fixtures", TILE_3_NAME)
 TILE_4_NAME = "01N_001E.tif"
 TILE_4_PATH = os.path.join(os.path.dirname(__file__), "fixtures", TILE_4_NAME)
+
+
+@pytest.fixture
+def in_process_pipeline(monkeypatch):
+    """Execute mock-heavy pipeline unit tests in the parent process.
+
+    Spawned workers intentionally do not inherit parent-process mocks.
+    These tests exercise stage/status logic rather than multiprocessing
+    itself.
+    """
+
+    def results(self):
+        result = None
+        for index, stage in enumerate(self):
+            if index == 0:
+                result = stage._target(*stage._args, **stage._kwargs)
+            else:
+                result = stage._target(result, *stage._args, **stage._kwargs)
+        if result is not None:
+            yield from result
+
+    monkeypatch.setattr(Pipeline, "results", results)
 
 
 ########### World.tif
@@ -112,16 +135,14 @@ def copy_fixtures():
 def isolated_work_dir(tmp_path, monkeypatch):
     """Run each test in a pytest-owned temporary working directory.
 
-    PixETL creates tile and source work directories relative to the current
-    working directory. Isolating the cwd gives every test its own workspace
-    without deleting unrelated files from the system temporary directory.
-    Pytest owns the lifetime and cleanup of ``tmp_path``.
+    PixETL creates tile and source work directories relative to the
+    current working directory. Isolating the cwd gives every test its
+    own workspace without deleting unrelated files from the system
+    temporary directory. Pytest owns the lifetime and cleanup of
+    ``tmp_path``.
     """
     monkeypatch.chdir(tmp_path)
     yield tmp_path
-
-
-#########
 
 
 minimal_layer_dict = {
@@ -222,6 +243,24 @@ def sample_vector_data():
     ]
     p = subprocess.run(proc_args, capture_output=True, check=True)
     assert p.stderr == b""
+
+    # The CSV fixture stores geom as EWKB hex, which ogr2ogr imports as text.
+    # Match the production vector-table contract by converting it to a native
+    # PostGIS geometry column before exercising spatial queries.
+    with create_engine(db_url).begin() as conn:
+        conn.execute(text(f"""
+                ALTER TABLE {dataset}.{version}
+                ALTER COLUMN geom
+                TYPE geometry(MultiPolygon, 4326)
+                USING ST_GeomFromEWKB(decode(geom, 'hex'))
+                """))
+        geometry_type, srid = conn.execute(text(f"""
+                SELECT GeometryType(geom), ST_SRID(geom)
+                FROM {dataset}.{version}
+                LIMIT 1
+                """)).fetchone()
+        assert geometry_type == "MULTIPOLYGON"
+        assert srid == 4326
 
     yield dataset, version
 

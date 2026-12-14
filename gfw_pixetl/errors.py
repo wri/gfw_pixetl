@@ -1,4 +1,5 @@
 from psycopg2 import OperationalError as PsycoOperationalError
+from psycopg2.errors import QueryCanceled
 from rasterio import RasterioIOError
 from sqlalchemy.exc import OperationalError as SQLAOperationalError
 
@@ -77,10 +78,22 @@ def retry_if_rasterio_io_error(exception) -> bool:
     return is_rasterio_io_error
 
 
+def is_statement_timeout(exception) -> bool:
+    """True if a DB query was cancelled, e.g. by statement_timeout.
+
+    Not retried: the same query against the same data would time out
+    again.
+    """
+    return isinstance(exception, QueryCanceled) or isinstance(
+        getattr(exception, "orig", None), QueryCanceled
+    )
+
+
 def retry_if_db_fell_over(exception) -> bool:
     if isinstance(exception, (PsycoOperationalError, SQLAOperationalError)) and (
         "SSL SYSCALL error: EOF detected" in str(exception)
         or "Connection refused" in str(exception)
+        or "out of memory" in str(exception)
     ):
         LOGGER.warning("SQLA error (suspect the DB fell over) - RETRY")
         return True  # i.e. retry
@@ -122,6 +135,14 @@ def _file_does_not_exist(e: Exception) -> bool:
         "No such file or directory",
         "not recognized as a supported file format",
         "Access Denied",
+        # Some access paths raise a generic HTTP error rather than an
+        # S3-SDK-style or local-filesystem-style message for the exact
+        # same "file genuinely doesn't exist yet" condition -- the normal,
+        # expected case on the first-ever run of a new dataset version.
+        # HTTP 404 unambiguously means Not Found per the HTTP spec, so
+        # this is safe to treat the same as the messages above rather
+        # than letting it propagate as a fatal, job-ending exception.
+        "HTTP response code: 404",
     ]
 
     return isinstance(e, RasterioIOError) and any(error in str(e) for error in errors)

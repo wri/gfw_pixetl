@@ -1,8 +1,11 @@
+import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import queue
+import traceback
 from math import floor, sqrt
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple, Union
+from time import perf_counter
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import rasterio
@@ -12,24 +15,27 @@ from rasterio.warp import transform_bounds
 from rasterio.windows import Window, bounds, from_bounds, union
 
 from gfw_pixetl import get_module_logger
-from gfw_pixetl.decorators import SubprocessKilledError, lazy_property, processify
+from gfw_pixetl.decorators import (
+    SubprocessKilledError,
+    exit_without_result_error,
+    lazy_property,
+    picklable_exception,
+    with_child_traceback,
+)
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import RasterSrcLayer
+from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+from gfw_pixetl.models.enums import DstFormat
 from gfw_pixetl.models.named_tuples import InputBandElement
 from gfw_pixetl.models.types import Bounds
 from gfw_pixetl.settings.gdal import GDAL_ENV
-from gfw_pixetl.settings.globals import GLOBALS
+from gfw_pixetl.settings.globals import GLOBALS, default_gdal_threads_per_tile
 from gfw_pixetl.sources import RasterSource
 from gfw_pixetl.tiles import Tile
 from gfw_pixetl.tiles.utils.named_tuples import Destination, Layer, Source
 from gfw_pixetl.tiles.utils.transform import transform
-from gfw_pixetl.utils import (
-    available_memory_per_process_bytes,
-    available_memory_per_process_mb,
-    get_co_workers,
-    snapped_window,
-)
-from gfw_pixetl.utils.gdal import create_multiband_vrt, create_vrt, just_copy_geotiff
+from gfw_pixetl.utils import snapped_window
+from gfw_pixetl.utils.gdal import create_multiband_vrt, gdal_cachemax_env
 from gfw_pixetl.utils.utils import create_empty_file, fetch_metadata
 
 LOGGER = get_module_logger(__name__)
@@ -42,10 +48,65 @@ def _gdal_cache_size(block_byte_size: int, max_blocks: int) -> int:
     return int(block_byte_size * max_blocks)
 
 
+def _persistent_window_worker(
+    result_queue, command_queue, tile_bytes: bytes, windows: List[Window]
+) -> None:
+    """Process all windows for one tile in one spawned interpreter.
+
+    The tile is serialized with dill by the parent so we do not depend
+    on RasterSrcTile and all of its cached state being stdlib-
+    pickleable. GDAL objects are created only after spawn, and the
+    process exits when the tile is complete so native allocations are
+    reclaimed at the tile boundary.
+    """
+    import dill
+
+    from gfw_pixetl.logs import configure_worker_logging
+
+    configure_worker_logging("INFO")
+    tile = dill.loads(tile_bytes)
+
+    for window_index, window in enumerate(windows):
+        try:
+            result = tile._transform_window_in_current_process(window)
+        except Exception as exc:
+            result_queue.put(
+                (
+                    "error",
+                    window_index,
+                    (picklable_exception(exc), traceback.format_exc()),
+                )
+            )
+            return
+        result_queue.put(("result", window_index, result))
+
+        # The parent admits the next window before allowing us to continue.
+        command = command_queue.get()
+        if command == "stop":
+            return
+        if command != "continue":
+            raise RuntimeError(f"Unknown persistent-worker command: {command!r}")
+
+
 class RasterSrcTile(Tile):
     def __init__(self, tile_id: str, grid: Grid, layer: RasterSrcLayer) -> None:
         super().__init__(tile_id, grid, layer)
         self.layer: RasterSrcLayer = layer
+        # See GLOBALS.raster_gdal_cachemax_mb for why this is a separate
+        # setting from raster_window_target_mb, and the reasoning behind
+        # its current value.
+        self.gdal_cachemax_mb: int = GLOBALS.raster_gdal_cachemax_mb
+        # RasterPipe sets this from the transform stage's actual worker
+        # count before transforming; this default assumes the full
+        # PROCESS_WORKERS for tiles used outside the pipe.
+        self.gdal_threads: int = (
+            GLOBALS.raster_tile_gdal_threads
+            or default_gdal_threads_per_tile(
+                GLOBALS.process_workers,
+                GLOBALS.allocated_vcpus,
+                GLOBALS.raster_tile_gdal_threads_max,
+            )
+        )
 
     @lazy_property
     def src(self) -> RasterSource:
@@ -127,25 +188,6 @@ class RasterSrcTile(Tile):
 
         return snapped_window(window)
 
-    def reset_for_retry(self) -> None:
-        """Clear all cached properties that reference files in work_dir.
-
-        ``src`` creates hardlinks into ``work_dir`` and a VRT file on disk.
-        ``intersecting_window`` is derived from ``src``.  Both are stored by
-        ``cached_property`` (via ``lazy_property``) in the instance
-        ``__dict__``, so deleting the key is all that is needed to force
-        recomputation on next access.
-
-        We must clear these *before* calling super(), which recreates
-        ``work_dir``, because the old cached ``src`` holds a ``RasterSource``
-        whose ``uri`` points to a VRT file that was deleted along with the
-        previous ``work_dir``.
-        """
-        for attr in ("src", "intersecting_window"):
-            self.__dict__.pop(attr, None)
-
-        super().reset_for_retry()
-
     def within(self) -> bool:
         """Check if target tile extent intersects with source extent."""
         return (
@@ -155,18 +197,25 @@ class RasterSrcTile(Tile):
         )
 
     def transform(self) -> bool:
-        """Write input data to output tile."""
+        """Write input data to output tile and report coarse phase timings."""
         LOGGER.debug(f"Transform tile {self.tile_id}")
+        total_started = perf_counter()
+        windows_seconds = 0.0
+        postprocess_seconds = 0.0
 
         try:
-            has_data: bool = self._process_windows()
+            phase_started = perf_counter()
+            has_data: bool = self._process_windows_with_kill_retries()
+            windows_seconds = perf_counter() - phase_started
 
             # creating gdal-geotiff and computing stats here
             # instead of in a separate stage to assure we don't run out of memory
             # the transform stage uses all available memory for concurrent processes.
             # Having another stage which needs a lot of memory might cause the process to crash
             if has_data:
+                phase_started = perf_counter()
                 self.postprocessing()
+                postprocess_seconds = perf_counter() - phase_started
 
         except SubprocessKilledError as e:
             LOGGER.exception(e)
@@ -177,12 +226,43 @@ class RasterSrcTile(Tile):
             self.status = "failed"
             has_data = True
 
+        LOGGER.info(
+            "PERF tile "
+            f"tile={self.tile_id} windows_s={windows_seconds:.3f} "
+            f"postprocess_s={postprocess_seconds:.3f} "
+            f"total_s={perf_counter() - total_started:.3f} status={self.status}"
+        )
         return has_data
 
+    def _process_windows_with_kill_retries(self) -> bool:
+        """Run _process_windows(), rerunning the tile if its window worker is
+        killed by a signal (see GLOBALS.raster_tile_kill_retries).
+
+        Outputs are recreated by windows() on every attempt, so a rerun
+        starts from a clean slate.
+        """
+        attempts = GLOBALS.raster_tile_kill_retries + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._process_windows()
+            except SubprocessKilledError as e:
+                if attempt == attempts:
+                    raise
+                LOGGER.warning(
+                    f"{e}; rerunning tile {self.tile_id} "
+                    f"(attempt {attempt + 1} of {attempts}) once memory "
+                    "admission allows"
+                )
+        raise AssertionError("unreachable")
+
     def _src_to_vrt(self) -> Tuple[DatasetReader, WarpedVRT]:
-        chunk_size = _gdal_cache_size(self._block_byte_size(), self._max_blocks())
+        chunk_size = _gdal_cache_size(self._block_byte_size(), self._max_blocks)
         with rasterio.Env(
             **GDAL_ENV,
+            # Bounds the general block cache (in bytes; see
+            # gdal_cachemax_env()). VSI/curl caching below is sized
+            # separately, per-file.
+            **gdal_cachemax_env(self.gdal_cachemax_mb),
             VSI_CACHE_SIZE=chunk_size,  # Cache size for current file.
             CPL_VSIL_CURL_CHUNK_SIZE=chunk_size,  # Chunk size for partial downloads
         ):
@@ -197,148 +277,264 @@ class RasterSrcTile(Tile):
                 transform=transform,
                 width=width,
                 height=height,
-                warp_mem_limit=available_memory_per_process_mb(),
+                # Bounded by the same fixed per-window target used for
+                # _max_blocks() (see GLOBALS.raster_window_target_mb), not
+                # available memory divided by worker count -- a warp's
+                # memory need is bounded by the window it's processing,
+                # not by how many other workers happen to exist.
+                warp_mem_limit=GLOBALS.raster_window_target_mb,
                 resampling=self.layer.resampling,
+                # Split each warp chunk's rows across threads sharing the same
+                # buffers (memory stays within warp_mem_limit).
+                NUM_THREADS=str(self.gdal_threads),
             )
 
         return src, vrt
 
     def _process_windows(self) -> bool:
-        # In case we have more workers than cores we can further subdivide the read process.
-        # In that case we will need to write the windows into separate files
-        # and merging them into one file at the end of the write process
-        co_workers: int = get_co_workers()
-        if co_workers >= 2:
-            has_data: bool = self._process_windows_parallel(co_workers)
+        """Process windows sequentially within this tile worker.
 
-        # Otherwise we just read the entire image in one process
-        # and write directly to target file.
-        else:
-            has_data = self._process_windows_sequential()
-
-        return has_data
-
-    def _process_windows_parallel(self, co_workers) -> bool:
-        """Process windows in parallel and write output into separate files.
-
-        Create VRT of output files and copy results into final GTIFF
+        Tile-level parallelism belongs to the pipeline. Windows run in
+        one spawned child per tile and are gated by shared memory
+        admission.
         """
-        LOGGER.info(f"Processing tile {self.tile_id} with {co_workers} co_workers")
-
-        has_data = False
-        out_files: List[str] = list()
-
-        with ProcessPoolExecutor(max_workers=co_workers) as executor:
-            future_to_window = {
-                executor.submit(self._parallel_transform, window): window
-                for window in self.windows()
-            }
-            for future in as_completed(future_to_window):
-                out_file = future.result()
-                if out_file is not None:
-                    out_files.append(out_file)
-
-        if out_files:
-            # merge all data into one VRT and copy to target file
-            vrt_name: str = os.path.join(self.tmp_dir, f"{self.tile_id}.vrt")
-            create_vrt(out_files, extent=self.bounds, vrt=vrt_name)
-            just_copy_geotiff(
-                vrt_name,
-                self.local_dst[self.default_format].uri,
-                self.dst[self.default_format].profile,
-            )
-            # Clean up tmp files
-            for f in out_files:
-                LOGGER.debug(f"Delete temporary file {f}")
-                os.remove(f)
-            has_data = True
-
-        return has_data
+        return self._process_windows_sequential()
 
     def _process_windows_sequential(self) -> bool:
-        """Read one window after another and update target file."""
-        LOGGER.info(f"Processing tile {self.tile_id} with a single worker")
+        """Process every window for this tile in one persistent spawned worker.
 
-        src: DatasetReader
-        vrt: WarpedVRT
-
-        src, vrt = self._src_to_vrt()
-        out_files = list()
-        try:
-            for window in self.windows():
-                out_files.append(self._processified_transform(vrt, window))
-        finally:
-            vrt.close()
-            src.close()
-
-        has_data = any(value is not None for value in out_files)
-
-        return has_data
-
-    def _parallel_transform(self, window) -> Optional[str]:
-        """When transforming in parallel, we need to read SRC and create VRT in
-        every process."""
-        src: DatasetReader
-        vrt: WarpedVRT
-
-        src, vrt = self._src_to_vrt()
-
-        try:
-            out_file: Optional[str] = self._processified_transform(vrt, window, True)
-        finally:
-            vrt.close()
-            src.close()
-
-        return out_file
-
-    @processify
-    def _processified_transform(
-        self, vrt: WarpedVRT, window: Window, write_to_seperate_files=False
-    ) -> Optional[str]:
-        """Wrapper to run _transform in a separate process.
-
-        This will make sure that memory gets completely cleared once a
-        window is processed. Without this, we might experience memory
-        leakage, in particular for float data types.
+        The child isolates native GDAL/Rasterio state for the tile
+        lifetime; window admission reserves memory before each window
+        begins.
         """
-        layer = Layer(input_bands=self.layer.input_bands, calc_string=self.layer.calc)
+        import dill
 
-        source = Source(vrt=vrt, crs=self.src.crs)
+        windows = self.windows()
+        if not windows:
+            MEMORY_ADMISSION.commit_tile_reservation()
+            return False
 
-        destination = Destination(
-            transform=self.dst[self.default_format].transform,
-            crs=self.dst[self.default_format].crs,
-            count=self.dst[self.default_format].profile["count"],
-            no_data=self.dst[self.default_format].nodata,
-            datatype=self.dst[self.default_format].dtype,
-            profile=self.dst[self.default_format].profile,
-            tmp_dir=self.tmp_dir,
-            uri=self.local_dst[self.default_format].uri,
-            write_to_separate_files=write_to_seperate_files,
+        LOGGER.info(
+            f"Processing tile {self.tile_id} with one persistent window worker "
+            f"({len(windows)} windows)"
         )
 
-        return transform(self.tile_id, window, layer, source, destination)
+        ctx = mp.get_context("spawn")
+        result_queue = ctx.Queue()
+        command_queue = ctx.Queue()
+        worker = ctx.Process(
+            target=_persistent_window_worker,
+            args=(result_queue, command_queue, dill.dumps(self), windows),
+            name=f"window-worker-{self.tile_id}",
+        )
+        out_files = []
+        first_window = True
+        # Bytes this process currently has reserved for the executing window.
+        window_reserved = 0
+        # Same for every window of this tile (see _window_reservation_bytes():
+        # it's derived from this tile's dtype/band count/target, none of
+        # which vary window to window), computed once rather than
+        # recomputed on every acquire/release call.
+        reservation_bytes = self._window_reservation_bytes()
+
+        LOGGER.debug(
+            "PERF window_worker_start "
+            f"tile={self.tile_id} window_start=1 window_end={len(windows)} "
+            f"window_count={len(windows)}"
+        )
+
+        try:
+            # The tile's startup reservation stays held until window 0 has
+            # finished, so let it cover window 0 and only reserve any excess.
+            # Asking for a full window reservation on top of it is a
+            # hold-and-wait: once startup reservations fill the headroom,
+            # every admitted tile waits on window 0 and none can release.
+            window_reserved = max(
+                0,
+                reservation_bytes - MEMORY_ADMISSION.held_startup_reservation_bytes(),
+            )
+            MEMORY_ADMISSION.acquire_window(self.tile_id, 0, window_reserved)
+            worker.start()
+
+            for received in range(len(windows)):
+                while True:
+                    try:
+                        kind, window_index, payload = result_queue.get(timeout=1)
+                        break
+                    except queue.Empty:
+                        if worker.is_alive():
+                            continue
+                        raise exit_without_result_error(
+                            f"Window worker for tile {self.tile_id}", worker.exitcode
+                        )
+
+                if window_reserved:
+                    MEMORY_ADMISSION.release_window(window_reserved)
+                    window_reserved = 0
+
+                if kind == "error":
+                    command_queue.put("stop")
+                    exc, child_traceback = payload
+                    # Re-raised for transform() to log once; the note carries
+                    # the child's traceback, which the unpickled exception
+                    # does not have.
+                    raise with_child_traceback(exc, child_traceback)
+
+                out_files.append(payload)
+                if first_window:
+                    MEMORY_ADMISSION.commit_tile_reservation()
+                    first_window = False
+
+                if received + 1 == len(windows):
+                    command_queue.put("stop")
+                    continue
+
+                # Reuse the tile worker; admission may wait before the next window.
+                MEMORY_ADMISSION.acquire_window(
+                    self.tile_id, window_index + 1, reservation_bytes
+                )
+                window_reserved = reservation_bytes
+                command_queue.put("continue")
+
+            worker.join(timeout=60)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=10)
+                raise SubprocessKilledError("Persistent window worker did not exit")
+            if worker.exitcode != 0:
+                raise exit_without_result_error(
+                    f"Window worker for tile {self.tile_id}", worker.exitcode
+                )
+        finally:
+            MEMORY_ADMISSION.commit_tile_reservation()
+            if window_reserved:
+                MEMORY_ADMISSION.release_window(window_reserved)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=10)
+            result_queue.close()
+            result_queue.join_thread()
+            command_queue.close()
+            command_queue.join_thread()
+
+        return any(value is not None for value in out_files)
+
+    def _transform_window_in_current_process(
+        self, window: Window, write_to_seperate_files=False
+    ) -> Optional[str]:
+        """Transform one window in the current (already spawned) process."""
+        # Create and close all GDAL-backed objects in the child process.  The
+        # persistent worker calls this repeatedly, then exits after the tile so
+        # native allocations are still bounded by one tile lifetime.
+        setup_started = perf_counter()
+        src, vrt = self._src_to_vrt()
+        setup_seconds = perf_counter() - setup_started
+        try:
+            layer = Layer(
+                input_bands=self.layer.input_bands, calc_string=self.layer.calc
+            )
+
+            source = Source(vrt=vrt, crs=self.src.crs)
+
+            destination = self._window_destination(
+                self.default_format, write_to_seperate_files
+            )
+            additional_destinations = [
+                self._window_destination(dst_format, write_to_seperate_files)
+                for dst_format in self._direct_output_formats()
+                if dst_format != self.default_format
+            ]
+
+            # The window's reads, warps and writes happen here, after
+            # _src_to_vrt()'s Env has exited, so the cache bound has to be in
+            # force here too. Otherwise GDAL uses its default of 5% of host
+            # RAM per process.
+            with rasterio.Env(**self._window_gdal_env()):
+                # transform() logs the window's single PERF record, including
+                # the source setup time measured here.
+                return transform(
+                    self.tile_id,
+                    window,
+                    layer,
+                    source,
+                    destination,
+                    additional_destinations=additional_destinations,
+                    setup_seconds=setup_seconds,
+                )
+        finally:
+            vrt.close()
+            src.close()
+
+    def _window_gdal_env(self) -> Dict[str, Any]:
+        """GDAL settings in force while a window is read, warped and written.
+
+        GDAL_NUM_THREADS lets GeoTIFF compress (and decompress) blocks
+        on several threads; the warp's own thread count is set on the
+        VRT.
+        """
+        return {
+            **gdal_cachemax_env(self.gdal_cachemax_mb),
+            "GDAL_NUM_THREADS": str(self.gdal_threads),
+        }
+
+    def _direct_output_formats(self) -> Tuple[str, ...]:
+        """Formats raster-source windows can produce without a full-raster
+        copy."""
+        return (DstFormat.geotiff, DstFormat.gdal_geotiff)
+
+    def _window_destination(
+        self, dst_format: str, write_to_separate_files: bool
+    ) -> Destination:
+        dst = self.dst[dst_format]
+        return Destination(
+            transform=dst.transform,
+            crs=dst.crs,
+            count=dst.profile["count"],
+            no_data=dst.nodata,
+            datatype=dst.dtype,
+            profile=dst.profile,
+            tmp_dir=self.tmp_dir,
+            uri=self.local_dst[dst_format].uri,
+            write_to_separate_files=write_to_separate_files,
+        )
 
     def windows(self) -> List[Window]:
-        """Creates local output file and returns list of size optimized windows
-        to process."""
-        LOGGER.debug(f"Create local output file for tile {self.tile_id}")
-        with rasterio.Env(**GDAL_ENV):
+        """Create both final raster outputs and return optimized windows.
+
+        Raster-source transforms write each block-aligned result
+        directly to both final GeoTIFF profiles.
+        """
+        LOGGER.debug(f"Create local output files for tile {self.tile_id}")
+        output_formats = self._direct_output_formats()
+        with rasterio.Env(**GDAL_ENV, **gdal_cachemax_env(self.gdal_cachemax_mb)):
+            # Generate windows from the default output; both profiles share the
+            # same raster geometry and block dimensions.
             with rasterio.open(
                 self.get_local_dst_uri(self.default_format),
                 "w",
                 **self.dst[self.default_format].profile,
             ) as dst:
                 windows = [window for window in self._windows(dst)]
-        self.set_local_dst(self.default_format)
+
+            for dst_format in output_formats:
+                if dst_format == self.default_format:
+                    continue
+                with rasterio.open(
+                    self.get_local_dst_uri(dst_format),
+                    "w",
+                    **self.dst[dst_format].profile,
+                ):
+                    pass
+
+        for dst_format in output_formats:
+            self.set_local_dst(dst_format)
 
         return windows
 
     def _windows(self, dst: DatasetWriter) -> Iterator[Window]:
         """Divides raster source into larger windows which will still fit into
         memory."""
-
-        block_count: int = int(sqrt(self._max_blocks()))
+        block_count: int = int(sqrt(self._max_blocks))
         x_blocks: int = int(dst.width / dst.block_shapes[0][0])
         y_blocks: int = int(dst.height / dst.block_shapes[0][1])
 
@@ -352,15 +548,14 @@ class RasterSrcTile(Tile):
                 except rasterio.errors.WindowError as e:
                     e_str = str(e)
                     if "Bounds and transform are inconsistent" in e_str:
-                        # FIXME: This check was introduced recently in rasterio
-                        # Figure out what it means to fail, and fix the window
-                        # generating code in this function
+                        # The generated window should be transform-consistent; log
+                        # enough context to diagnose violations of that invariant.
                         LOGGER.warning(
                             f"Bogus window generated for tile {self.tile_id}! "
                             f"i: {i} j: {j} max_i: {max_i} max_j: {max_j} window: {window}"
                         )
                     elif "Intersection is empty Window" in e_str:
-                        # Seems harmless to skip empty windows we generate
+                        # Empty intersections contain no pixels to process.
                         continue
                     elif "windows do not intersect" in e_str:
                         # Hmm, should this happen? Log for further investigation
@@ -371,62 +566,70 @@ class RasterSrcTile(Tile):
                     else:
                         raise
 
-    def _max_blocks(self) -> int:
-        """Calculate the maximum amount of blocks we can fit into memory,
-        making sure that blocks can always fill a squared extent.
-
-        We can only use a fraction of the available memory per process
-        per block b/c we might have multiple copies of the array at the
-        same time. Using a divisor of 8 leads to max memory usage of
-        about 75%.
-        """
-
-        # Adjust divisor to band count
-        divisor = GLOBALS.divisor
-
-        # Float data types seem to need more memory.
-        if np.issubdtype(
-            self.dst[self.default_format].dtype, np.floating
-        ) or np.issubdtype(self.src.dtype, np.floating):
-            divisor *= 2
-            LOGGER.debug("Divisor doubled for float data")
-
-            # Float64s require even more?
-            if (
-                self.dst[self.default_format].dtype == np.dtype("float64")
-            ) or self.src.dtype == np.dtype("float64"):
-                divisor *= 2
-                LOGGER.debug("Divisor doubled again for float64 data")
-
-        # Multiple layers need more memory
-        divisor *= self.layer.band_count
-
-        # Decrease block size if we have co-workers.
-        # This way we can process more blocks in parallel.
-        co_workers = get_co_workers()
-        if co_workers >= 2:
-            divisor *= co_workers
-            LOGGER.debug("Divisor multiplied for multiple workers")
-
-        # further reduce block size in case we need to perform additional computations
+    def _window_working_copies(self) -> int:
+        """How many simultaneous copies of one window's data this tile's
+        transform needs -- see GLOBALS.raster_window_working_copies /
+        raster_window_calc_working_copies."""
         if self.layer.calc is not None:
-            divisor **= 2
-            LOGGER.debug("Divisor squared for calc operations")
+            return GLOBALS.raster_window_calc_working_copies
+        return GLOBALS.raster_window_working_copies
 
-        LOGGER.debug(f"Divisor set to {divisor} for tile {self.tile_id}")
+    @lazy_property
+    def _max_blocks(self) -> int:
+        """Calculate the maximum number of blocks one window can read at
+        once, sized against a fixed target footprint (see
+        GLOBALS.raster_window_target_mb) -- independent of worker count or
+        total instance memory, unlike the old approach of dividing
+        available memory by an assumed worker count. Every window, on any
+        instance or worker-count configuration, aims for roughly the same
+        footprint; MEMORY_ADMISSION's live cgroup-pressure gate decides how
+        many can run concurrently (see _window_reservation_bytes()), not a
+        static a-priori guess baked into the window size itself.
 
+        dtype and band count are already correctly reflected in
+        _block_byte_size() (it computes the actual byte size of one block
+        for this tile's actual dtype/band count), so they are not
+        adjusted for again here -- only working_copies, which accounts for
+        something _block_byte_size() does not: needing more than one copy
+        of a block's data in memory at once.
+
+        A lazy_property (computed once per tile, cached), not a plain
+        method: this is called once per tile from _windows() and
+        _window_reservation_bytes(), but once per *window* from
+        _src_to_vrt() (which sets up a fresh VRT for every window read).
+        The three calls always compute the same, fully deterministic
+        answer for a given tile -- caching avoids redoing that arithmetic
+        dozens or hundreds of times per tile, and keeps the sizing log line
+        below (DEBUG by default; raise the log level to see it) to one per
+        tile instead of one per window when it is enabled.
+        """
+        working_copies = self._window_working_copies()
+        target_bytes = GLOBALS.raster_window_target_mb * 1000000
         block_byte_size: int = self._block_byte_size()
-        memory_per_process: float = available_memory_per_process_bytes() / divisor
 
         # make sure we get a number whose sqrt is a whole number
-        max_blocks: int = max(1, floor(sqrt(memory_per_process / block_byte_size)) ** 2)
+        max_blocks: int = max(
+            1,
+            floor(sqrt(target_bytes / (working_copies * block_byte_size))) ** 2,
+        )
 
         LOGGER.debug(
-            f"Maximum number of blocks for tile {self.tile_id} to read at once: {max_blocks}. "
-            f"Expected max chunk size: {max_blocks * block_byte_size} B."
+            f"Target window size {target_bytes} B, working_copies={working_copies} "
+            f"-> maximum number of blocks for tile {self.tile_id} to read at once: "
+            f"{max_blocks}. Expected max chunk size: {max_blocks * block_byte_size} B."
         )
 
         return max_blocks
+
+    def _window_reservation_bytes(self) -> int:
+        """The memory to reserve with MEMORY_ADMISSION for one window of this
+        tile, computed from the same numbers _max_blocks() used -- so admission
+        reserves what a window is actually expected to use, not a single flat
+        size applied identically regardless of dtype, band count, or how many
+        blocks actually fit in the target."""
+        return int(
+            self._max_blocks * self._block_byte_size() * self._window_working_copies()
+        )
 
     def _block_byte_size(self):
         shape = (
@@ -447,7 +650,6 @@ class RasterSrcTile(Tile):
 
     def _reproject_dst_window(self, dst_window: Window) -> Window:
         """Reproject window into same projection as source raster."""
-
         dst_bounds: Bounds = bounds(
             window=dst_window,
             transform=self.dst[self.default_format].transform,
@@ -469,7 +671,6 @@ class RasterSrcTile(Tile):
     ) -> Tuple[rasterio.Affine, float, float]:
         """Compute Affine transformation, width and height for WarpedVRT using
         output CRS and pixel size."""
-
         LOGGER.debug(f"Output Bounds {west, south, east, north}")
         north, west = self.grid.snap_coordinates(north, west)
         south, east = self.grid.snap_coordinates(south, east)

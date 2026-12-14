@@ -1,6 +1,6 @@
 [project]
 name = "gfw_pixetl"
-version = "1.9.1a1"
+version = "1.7.8.2"
 description = "Tool to preprocess GFW tiles"
 authors = [{ name = "Thomas Maschler" }]
 license = { text = "MIT" }
@@ -37,10 +37,11 @@ dev = [
     "pre-commit",
     "pytest",
     "pytest-cov",
+    "types-python-dateutil",
 ]
 
 [project.scripts]
-pixetl      = "gfw_pixetl.pixetl:cli"
+pixetl      = "gfw_pixetl.pixetl:main"
 pixetl_prep = "gfw_pixetl.pixetl_prep:cli"
 
 [build-system]

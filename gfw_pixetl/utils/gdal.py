@@ -115,10 +115,26 @@ def _copy_creation_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def gdal_cachemax_env(cachemax_mb: Optional[int]) -> Dict[str, int]:
+    """rasterio.Env keyword arguments that set GDAL's block cache to
+    *cachemax_mb* MB (none if it is None).
+
+    rasterio special-cases GDAL_CACHEMAX: it requires an int and passes it
+    to GDALSetCacheMax64(), which takes **bytes**. GDAL's own convention
+    (values below 100000 are MB) applies only to the config option, e.g.
+    in a subprocess's environment. Passing the MB figure here set a cache
+    of a few KB.
+    """
+    if cachemax_mb is None:
+        return {}
+    return {"GDAL_CACHEMAX": int(cachemax_mb) * 1024 * 1024}
+
+
 @processify
-def just_copy_geotiff(src_uri, dst_uri, profile):
+def just_copy_geotiff(src_uri, dst_uri, profile, gdal_cachemax_mb=None):
     creation_profile = _copy_creation_profile(profile)
-    with rasterio.Env(**get_gdal_env()):
+    env_options = {**get_gdal_env(), **gdal_cachemax_env(gdal_cachemax_mb)}
+    with rasterio.Env(**env_options):
         raster_copy(
             src_uri,
             dst_uri,

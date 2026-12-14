@@ -1,7 +1,7 @@
 # This file is a modified version of https://github.com/gtsystem/parallelpipe
 # intended to add awareness of whether or not a task has been killed
 # by the OOM killer.
-"""This class provide a transparent way to use multi step map reduce task.
+r"""This class provide a transparent way to use multi step map reduce task.
 
          / map - map2 - reduce
 producer - map - map2 /
@@ -22,21 +22,57 @@ This version adds two things:
      b. Records an OomKillEvent on the error queue so the caller knows
         which stage was affected.
 
-2. OomKillEvent / OomKillException types that let callers (e.g. PixETL's
-   _process_pipe) distinguish an OOM kill from an ordinary exception and
-   react accordingly (typically: retry with fewer workers).
+2. OomKillEvent / OomKillException types that let callers distinguish an
+   involuntarily killed worker from an ordinary task exception and fail the
+   job without hanging the pipeline.
 """
 
+import logging
+import multiprocessing as mp
+import os
 import threading
 import time
 from collections.abc import Iterable
-from multiprocessing import Process, Queue
+from multiprocessing.context import SpawnProcess
+from multiprocessing.process import BaseProcess
+from multiprocessing.queues import Queue
 
 import dill
+
+from gfw_pixetl import get_module_logger
+
+LOGGER = get_module_logger(__name__)
+
+# Use spawn so workers do not inherit native-library thread state.
+_MP_CONTEXT = mp.get_context("spawn")
 
 # ---------------------------------------------------------------------------
 # Public exception types
 # ---------------------------------------------------------------------------
+
+
+def _log_live_threads(kind, target):
+    """Log the names of other live threads when a worker is started.
+
+    DEBUG diagnostics only. Workers are spawned, so these threads are
+    not copied into them; the record only helps explain unexpected
+    threads in the parent. Names only: full stacks for every thread at
+    every worker start made this one of the largest sources of log
+    volume.
+    """
+    if not LOGGER.isEnabledFor(logging.DEBUG):
+        return
+    current_ident = threading.get_ident()
+    others = [t.name for t in threading.enumerate() if t.ident != current_ident]
+    if not others:
+        return
+    LOGGER.debug(
+        "Live threads at worker start: kind=%s target=%s pid=%d threads=%s",
+        kind,
+        target,
+        os.getpid(),
+        ",".join(others),
+    )
 
 
 class OomKillEvent:
@@ -91,7 +127,7 @@ def iterqueue(queue, expected):
         expected -= 1
 
 
-class Task(Process):
+class Task(SpawnProcess):
     """One worker process that runs a callable in a subprocess."""
 
     def __init__(self, callable, args=(), kwargs={}):
@@ -120,6 +156,10 @@ class Task(Process):
         return None
 
     def run(self):
+        # Spawned workers configure logging independently of the parent.
+        from gfw_pixetl.logs import configure_worker_logging
+
+        configure_worker_logging("INFO")
         input = self._consume()
         put_item = self._que_out.put
         func = dill.loads(self._callable)
@@ -156,7 +196,7 @@ class Task(Process):
 # ---------------------------------------------------------------------------
 
 
-def _is_oom_killed(process: Process) -> bool:
+def _is_oom_killed(process: BaseProcess) -> bool:
     """Return True if *process* was killed by SIGKILL / OOM killer."""
     ec = process.exitcode
     # exitcode is None while the process is still alive.
@@ -277,6 +317,7 @@ class Stage(object):
 
     def _start(self):
         for p in self.processes:
+            _log_live_threads("parallelpipe", p.name)
             p.start()
 
     def _join(self):
@@ -330,9 +371,11 @@ class Pipeline(list):
         # Wire inter-stage queues
         # ------------------------------------------------------------------ #
         tt = None
+        queues = []
         for i, tf in enumerate(self[:-1]):
             tt = self[i + 1]
-            q = Queue(tf.qsize)
+            q = _MP_CONTEXT.Queue(tf.qsize)
+            queues.append(q)
             tf.set_out(q, tt.workers)
             tt.set_in(q, tf.workers)
 
@@ -340,8 +383,9 @@ class Pipeline(list):
             tt = self[0]
 
         # Final output queue (feeds the main thread)
-        out_q = Queue(tt.qsize)
-        err_q = Queue()
+        out_q = _MP_CONTEXT.Queue(tt.qsize)
+        err_q = _MP_CONTEXT.Queue()
+        queues.extend([out_q, err_q])
         tt.set_out(out_q, 1)
 
         # Total number of EXIT tokens we expect on err_q:
@@ -350,18 +394,8 @@ class Pipeline(list):
         total_workers = sum(t.workers for t in self)
 
         # ------------------------------------------------------------------ #
-        # Start watchdogs (one per stage, before workers so they're ready)
+        # Build watchdogs now; start their threads after worker processes.
         # ------------------------------------------------------------------ #
-        watchdogs = []
-        for stg in self:
-            wd = _StageWatchdog(
-                stg, stg._processes[0]._que_out if stg.processes else out_q, err_q
-            )
-            # Reconstruct: the watchdog needs the actual queue and follower count
-            # We'll set these properly below after the stages have been wired.
-            watchdogs.append((wd, stg))
-
-        # Rebuild watchdogs now that wiring is done (processes have their queues set)
         watchdogs = []
         for stg in self:
             # The output queue for this stage is stored on its processes
@@ -374,13 +408,14 @@ class Pipeline(list):
         for stg in self:
             stg.set_err(err_q)
 
-        # Start watchdogs first so they're ready before any worker can die
-        for wd in watchdogs:
-            wd.start()
-
-        # Start worker processes
+        # Start workers before watchdog threads. Early exits remain observable
+        # through process exit codes when the watchdogs begin.
         for stg in self:
             stg._start()
+
+        # Start watchdog threads after all worker processes are running.
+        for wd in watchdogs:
+            wd.start()
 
         # ------------------------------------------------------------------ #
         # Yield results from the final output queue
@@ -393,13 +428,24 @@ class Pipeline(list):
         # ------------------------------------------------------------------ #
         raw_errors = list(iterqueue(err_q, total_workers))
 
-        # Stop watchdogs
+        # Stop and join watchdogs before returning from this pipeline.
+        # Join watchdogs so no monitoring threads leak into a later pipeline.
         for wd in watchdogs:
             wd.stop()
+        for wd in watchdogs:
+            wd.join()
 
         # Join all worker processes
         for stg in self:
             stg._join()
+
+        # Only the watchdogs put from this process (EXIT sentinels and OOM
+        # events, a few bytes each), so flushing their feeder threads cannot
+        # block on a full pipe. Closing here stops those threads outliving
+        # the pipeline.
+        for q in queues:
+            q.close()
+            q.join_thread()
 
         # ------------------------------------------------------------------ #
         # Separate OOM events from regular exceptions

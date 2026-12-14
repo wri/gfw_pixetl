@@ -3,6 +3,7 @@ from copy import deepcopy
 from math import isclose
 
 import numpy as np
+import pytest
 import rasterio
 from rasterio.enums import ColorInterp
 
@@ -37,7 +38,7 @@ def test_src_tile_intersects_wm(LAYER_WM):
 def test_transform_final(LAYER):
     assert isinstance(LAYER, layers.RasterSrcLayer)
     tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
-    assert tile.dst[tile.default_format].crs.is_valid
+    assert tile.dst[tile.default_format].crs == tile.grid.crs
 
     with rasterio.Env(**GDAL_ENV), rasterio.open(tile.src.uri) as tile_src:
         window = rasterio.windows.from_bounds(
@@ -65,7 +66,6 @@ def test_transform_final(LAYER):
     assert src_profile["compress"].lower() == LAYER.dst_profile["compress"].lower()
     assert src_profile["count"] == 1
     assert src_profile["crs"].to_epsg() == LAYER.grid.crs.to_epsg()
-    assert src_profile["crs"].is_valid
     assert src_profile["driver"] == "GTiff"
     assert src_profile["dtype"] == LAYER.dst_profile["dtype"]
     assert src_profile["height"] == LAYER.grid.cols
@@ -80,6 +80,49 @@ def test_transform_final(LAYER):
     os.remove(tile.local_dst[tile.default_format].uri)
 
 
+def test_transform_writes_both_geotiff_formats_directly(LAYER, monkeypatch):
+    """Raster source windows produce both final TIFFs without CreateCopy."""
+    assert isinstance(LAYER, layers.RasterSrcLayer)
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+
+    def fail_if_copied(*args, **kwargs):
+        raise AssertionError(
+            "raster-source transform must not run full-raster CreateCopy"
+        )
+
+    monkeypatch.setattr("gfw_pixetl.tiles.tile._copy_geotiff_spawned", fail_if_copied)
+
+    tile.transform()
+
+    assert set(tile.local_dst) == {"geotiff", "gdal-geotiff"}
+    geotiff_uri = tile.local_dst["geotiff"].uri
+    gdal_geotiff_uri = tile.local_dst["gdal-geotiff"].uri
+
+    with (
+        rasterio.Env(**GDAL_ENV),
+        rasterio.open(geotiff_uri) as geotiff,
+        rasterio.open(gdal_geotiff_uri) as gdal_geotiff,
+    ):
+        np.testing.assert_array_equal(geotiff.read(), gdal_geotiff.read())
+        assert geotiff.crs == gdal_geotiff.crs
+        assert geotiff.transform == gdal_geotiff.transform
+        assert geotiff.width == gdal_geotiff.width
+        assert geotiff.height == gdal_geotiff.height
+        assert geotiff.count == gdal_geotiff.count
+        assert geotiff.dtypes == gdal_geotiff.dtypes
+        assert geotiff.nodatavals == gdal_geotiff.nodatavals
+        assert geotiff.block_shapes == gdal_geotiff.block_shapes
+        assert geotiff.compression.value.lower() == "deflate"
+        assert (
+            gdal_geotiff.compression.value.lower()
+            == LAYER.dst_profile["compress"].lower()
+        )
+        assert gdal_geotiff.profile["interleave"] == "band"
+
+    os.remove(geotiff_uri)
+    os.remove(gdal_geotiff_uri)
+
+
 def test_transform_final_wm():
     layer_dict_wm = deepcopy(LAYER_DICT)
     layer_dict_wm["grid"] = "zoom_0"
@@ -90,7 +133,7 @@ def test_transform_final_wm():
     assert isinstance(layer_wm, layers.RasterSrcLayer)
     tile = RasterSrcTile("000R_000C", layer_wm.grid, layer_wm)
 
-    assert tile.dst[tile.default_format].crs.is_valid
+    assert tile.dst[tile.default_format].crs == tile.grid.crs
     tile.transform()
 
     LOGGER.debug(tile.local_dst[tile.default_format].uri)
@@ -110,7 +153,6 @@ def test_transform_final_wm():
     assert src_profile["compress"].lower() == layer_wm.dst_profile["compress"].lower()
     assert src_profile["count"] == 1
     assert src_profile["crs"].to_epsg() == layer_wm.grid.crs.to_epsg()
-    assert src_profile["crs"].is_valid
     assert src_profile["driver"] == "GTiff"
     assert src_profile["dtype"] == layer_wm.dst_profile["dtype"]
     assert src_profile["height"] == layer_wm.grid.cols
@@ -131,7 +173,7 @@ def test_transform_final_wm():
 def test_transform_final_multi_in(LAYER_MULTI, LAYER):
     assert isinstance(LAYER_MULTI, layers.RasterSrcLayer)
     tile = RasterSrcTile("10N_010E", LAYER_MULTI.grid, LAYER_MULTI)
-    assert tile.dst[tile.default_format].crs.is_valid
+    assert tile.dst[tile.default_format].crs == tile.grid.crs
 
     with rasterio.Env(**GDAL_ENV), rasterio.open(tile.src.uri) as tile_src:
         assert tile_src.profile["count"] == 2
@@ -164,7 +206,6 @@ def test_transform_final_multi_in(LAYER_MULTI, LAYER):
     assert src_profile["compress"].lower() == LAYER.dst_profile["compress"].lower()
     assert src_profile["count"] == 1
     assert src_profile["crs"].to_epsg() == LAYER.grid.crs.to_epsg()
-    assert src_profile["crs"].is_valid
     assert src_profile["driver"] == "GTiff"
     assert src_profile["dtype"] == LAYER.dst_profile["dtype"]
     assert src_profile["height"] == LAYER.grid.cols
@@ -186,7 +227,7 @@ def test_transform_final_multi_out(LAYER_MULTI, LAYER):
     LAYER_MULTI.photometric = PhotometricType.rgb
 
     tile = RasterSrcTile("10N_010E", LAYER_MULTI.grid, LAYER_MULTI)
-    assert tile.dst[tile.default_format].crs.is_valid
+    assert tile.dst[tile.default_format].crs == tile.grid.crs
 
     with rasterio.Env(**GDAL_ENV), rasterio.open(tile.src.uri) as tile_src:
         assert tile_src.profile["count"] == 2
@@ -219,7 +260,6 @@ def test_transform_final_multi_out(LAYER_MULTI, LAYER):
     assert src_profile["compress"].lower() == LAYER.dst_profile["compress"].lower()
     assert src_profile["count"] == 3
     assert src_profile["crs"].to_epsg() == LAYER.grid.crs.to_epsg()
-    assert src_profile["crs"].is_valid
     assert src_profile["driver"] == "GTiff"
     assert src_profile["dtype"] == LAYER.dst_profile["dtype"]
     assert src_profile["height"] == LAYER.grid.cols
@@ -301,3 +341,139 @@ def test__block_byte_size_single(LAYER):
 def test__block_byte_size_multi(LAYER_MULTI):
     tile = RasterSrcTile("10N_010E", LAYER_MULTI.grid, LAYER_MULTI)
     assert tile._block_byte_size() == 2 * 2 * 400 * 400
+
+
+class _UnpicklableWindowError(Exception):
+    def __reduce__(self):
+        raise TypeError("cannot pickle this exception")
+
+
+class _FailingWindowTile:
+    def _transform_window_in_current_process(self, window):
+        raise _UnpicklableWindowError("window exploded")
+
+
+def test_window_worker_reports_unpicklable_errors_with_traceback():
+    import queue as queue_module
+
+    import dill
+    from rasterio.windows import Window
+
+    from gfw_pixetl.decorators import WorkerProcessError
+    from gfw_pixetl.tiles.raster_src_tile import _persistent_window_worker
+
+    results = queue_module.Queue()
+    commands = queue_module.Queue()
+    _persistent_window_worker(
+        results, commands, dill.dumps(_FailingWindowTile()), [Window(0, 0, 1, 1)]
+    )
+
+    kind, window_index, (exc, child_traceback) = results.get_nowait()
+    assert (kind, window_index) == ("error", 0)
+    assert isinstance(exc, WorkerProcessError)
+    assert "window exploded" in str(exc)
+    assert "_transform_window_in_current_process" in child_traceback
+
+
+def test_tile_is_rerun_when_window_worker_is_killed(LAYER, monkeypatch):
+    from gfw_pixetl.decorators import SubprocessKilledError
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    outcomes = [SubprocessKilledError("killed by SIGKILL"), True]
+
+    def fake_process_windows():
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(tile, "_process_windows", fake_process_windows)
+    monkeypatch.setattr(GLOBALS, "raster_tile_kill_retries", 1)
+    assert tile._process_windows_with_kill_retries() is True
+
+    outcomes[:] = [SubprocessKilledError("killed by SIGKILL")] * 2
+    with pytest.raises(SubprocessKilledError):
+        tile._process_windows_with_kill_retries()
+
+
+def _gdal_cache_max_bytes():
+    """GDAL's current block-cache limit, from the libgdal rasterio loaded."""
+    import ctypes
+    import glob
+
+    libdir = os.path.join(os.path.dirname(rasterio.__file__), "..", "rasterio.libs")
+    candidates = glob.glob(os.path.join(libdir, "libgdal*.so*"))
+    if not candidates:
+        pytest.skip("rasterio's bundled libgdal not found")
+    gdal = ctypes.CDLL(candidates[0])
+    gdal.GDALGetCacheMax64.restype = ctypes.c_int64
+    return gdal.GDALGetCacheMax64()
+
+
+def test_gdal_cachemax_env_is_in_bytes():
+    from gfw_pixetl.utils.gdal import gdal_cachemax_env
+
+    assert gdal_cachemax_env(None) == {}
+    assert gdal_cachemax_env(512) == {"GDAL_CACHEMAX": 512 * 1024 * 1024}
+    with rasterio.Env(**gdal_cachemax_env(512)):
+        assert _gdal_cache_max_bytes() == 512 * 1024 * 1024
+
+
+def test_window_work_runs_under_the_cache_bound(LAYER, monkeypatch):
+    import gfw_pixetl.tiles.raster_src_tile as raster_src_tile
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    tile.gdal_cachemax_mb = 768
+    window = tile.windows()[0]
+    seen = {}
+
+    def fake_transform(*args, **kwargs):
+        seen["cache"] = _gdal_cache_max_bytes()
+
+    monkeypatch.setattr(raster_src_tile, "transform", fake_transform)
+    tile._transform_window_in_current_process(window)
+
+    assert seen["cache"] == 768 * 1024 * 1024
+
+
+def test_window_worker_uses_configured_gdal_threads(LAYER, monkeypatch):
+    import gfw_pixetl.tiles.raster_src_tile as raster_src_tile
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", 3)
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    window = tile.windows()[0]
+
+    src, vrt = tile._src_to_vrt()
+    try:
+        assert vrt.warp_extras["NUM_THREADS"] == "3"
+    finally:
+        vrt.close()
+        src.close()
+
+    seen = {}
+
+    def fake_transform(*args, **kwargs):
+        seen["threads"] = rasterio.env.getenv().get("GDAL_NUM_THREADS")
+
+    monkeypatch.setattr(raster_src_tile, "transform", fake_transform)
+    tile._transform_window_in_current_process(window)
+    assert seen["threads"] == "3"
+
+
+def test_threaded_transform_matches_single_threaded(LAYER, monkeypatch):
+    # Same pixels whichever thread count GDAL uses.
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    outputs = {}
+    for threads in (1, 2):
+        monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", threads)
+        tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+        for window in tile.windows():
+            tile._transform_window_in_current_process(window)
+        with rasterio.open(tile.get_local_dst_uri(tile.default_format)) as dst:
+            outputs[threads] = dst.read()
+        tile.remove_work_dir()
+
+    np.testing.assert_array_equal(outputs[1], outputs[2])

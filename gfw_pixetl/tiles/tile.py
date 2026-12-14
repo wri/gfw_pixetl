@@ -1,17 +1,22 @@
 import copy
+import multiprocessing as mp
 import os
 import shutil
+import traceback
 from abc import ABC
-from typing import Dict
+from multiprocessing.connection import wait
+from time import perf_counter
+from typing import Dict, Optional
 
 import rasterio
 from rasterio.coords import BoundingBox
 from rasterio.crs import CRS
 
 from gfw_pixetl import get_module_logger
-from gfw_pixetl.decorators import SubprocessKilledError
+from gfw_pixetl.decorators import SubprocessKilledError, exit_without_result_error
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import Layer
+from gfw_pixetl.memory_admission import MEMORY_ADMISSION
 from gfw_pixetl.models.enums import DstFormat
 from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.sources import Destination, RasterSource
@@ -23,6 +28,55 @@ from gfw_pixetl.utils.path import create_dir
 LOGGER = get_module_logger(__name__)
 
 stats_ext = ".aux.xml"  # Extension of stats sidecar gdalinfo -stats creates
+_COPY_CONTEXT = mp.get_context("spawn")
+
+
+def _copy_geotiff_target(
+    conn, src_uri, dst_uri, profile, gdal_cachemax_mb=None
+) -> None:
+    """Run the memory-heavy GDAL copy in a disposable spawned process."""
+    try:
+        just_copy_geotiff(src_uri, dst_uri, profile, gdal_cachemax_mb=gdal_cachemax_mb)
+        conn.send((True, None))
+    except BaseException:
+        conn.send((False, traceback.format_exc()))
+    finally:
+        conn.close()
+
+
+def _copy_geotiff_spawned(src_uri, dst_uri, profile, gdal_cachemax_mb=None) -> None:
+    """Copy a GeoTIFF in a child whose exit deterministically reclaims
+    memory."""
+    recv_conn, send_conn = _COPY_CONTEXT.Pipe(duplex=False)
+    process = _COPY_CONTEXT.Process(
+        target=_copy_geotiff_target,
+        args=(send_conn, src_uri, dst_uri, profile, gdal_cachemax_mb),
+        name="pixetl-geotiff-copy",
+    )
+    process.start()
+    send_conn.close()
+    try:
+        # Read before joining: a report larger than the pipe buffer (a long
+        # traceback) would otherwise block the child's send() and the join.
+        wait([recv_conn, process.sentinel])
+        report = None
+        if recv_conn.poll():
+            try:
+                report = recv_conn.recv()
+            except EOFError:
+                report = None
+        process.join()
+        if report is not None:
+            ok, error = report
+            if not ok:
+                raise RuntimeError(f"GeoTIFF copy subprocess failed:\n{error}")
+        else:
+            raise exit_without_result_error("GeoTIFF copy subprocess", process.exitcode)
+    finally:
+        recv_conn.close()
+        if process.is_alive():
+            process.terminate()
+            process.join()
 
 
 class Tile(ABC):
@@ -103,26 +157,22 @@ class Tile(ABC):
         self.status = "pending"
         self.metadata: Dict[str, Dict] = dict()
 
+        # Per-tile-type override for the geotiff-copy step's (and, for
+        # raster, the window-read/warp step's) GDAL_CACHEMAX, in MB.
+        # None here is just a neutral placeholder -- both subclasses set
+        # their own value (see RasterSrcTile.__init__ and
+        # VectorSrcTile.__init__). Leaving either one at None would mean
+        # GDAL falls back to its own default of 5% of host RAM *per
+        # process*, which is exactly the failure shape both pipelines
+        # actually hit under real concurrency: with N processes running
+        # at once, that default's aggregate ceiling scales with N and
+        # with host RAM, not with how much memory the instance actually
+        # has to give out. See just_copy_geotiff()/create_gdal_geotiff()
+        # for where this is actually applied.
+        self.gdal_cachemax_mb: Optional[int] = None
+
     def remove_work_dir(self):
         shutil.rmtree(self.work_dir, ignore_errors=True)
-
-    def reset_for_retry(self) -> None:
-        """Prepare this tile to be processed again after an OOM kill.
-
-        Resets all mutable state that accumulates during a pipeline run
-        so that the tile can safely pass through the full pipeline a
-        second time.  Subclasses should call
-        ``super().reset_for_retry()`` and then clear any additional
-        cached properties they own.
-        """
-        self.status = "pending"
-        self.metadata = {}
-        self.local_dst = {}
-
-        # Recreate work directories in case delete_work_dir already ran
-        # for tiles that completed before the OOM kill hit.
-        create_dir(self.work_dir)
-        create_dir(self.tmp_dir)
 
     def set_local_dst(self, dst_format) -> None:
         if hasattr(self, "local_src"):
@@ -142,15 +192,21 @@ class Tile(ABC):
 
     def create_gdal_geotiff(self) -> None:
         dst_format = DstFormat.gdal_geotiff
+        if dst_format in self.local_dst:
+            LOGGER.info(
+                f"Local Gdal Geotiff already exists for tile {self.tile_id}; skip copying"
+            )
+            return
         if self.default_format != dst_format:
             LOGGER.info(
                 f"Create copy of local file as Gdal Geotiff for tile {self.tile_id}"
             )
 
-            just_copy_geotiff(
+            _copy_geotiff_spawned(
                 self.local_dst[self.default_format].uri,
                 self.get_local_dst_uri(dst_format),
                 self.dst[dst_format].profile,
+                gdal_cachemax_mb=self.gdal_cachemax_mb,
             )
             self.set_local_dst(dst_format)
         else:
@@ -199,14 +255,34 @@ class Tile(ABC):
                     os.remove(local_file)
 
     def postprocessing(self):
-        """Once we have the final geotiff, all postprocessing steps should be
-        the same no matter the source format and grid type."""
+        """Finalize a tile and report coarse copy/statistics timings."""
+        total_started = perf_counter()
 
-        # Add superior compression, which only works with GDAL drivers
+        # Add superior compression, which only works with GDAL drivers.
+        phase_started = perf_counter()
         self.create_gdal_geotiff()
+        copy_seconds = perf_counter() - phase_started
 
-        # Compute stats and histogram
-        for dst_format in self.local_dst.keys():
-            self.metadata[dst_format] = self.local_dst[dst_format].metadata(
-                self.layer.compute_stats, self.layer.compute_histogram
-            )
+        # Structural metadata is cheap. Stats/histograms require full raster
+        # scans, so only those opt-in paths are memory- and concurrency-gated.
+        phase_started = perf_counter()
+        needs_stats_gate = self.layer.compute_stats or self.layer.compute_histogram
+        if needs_stats_gate:
+            with MEMORY_ADMISSION.stats_slot(self.tile_id):
+                for dst_format in self.local_dst.keys():
+                    self.metadata[dst_format] = self.local_dst[dst_format].metadata(
+                        self.layer.compute_stats, self.layer.compute_histogram
+                    )
+        else:
+            for dst_format in self.local_dst.keys():
+                self.metadata[dst_format] = self.local_dst[dst_format].metadata(
+                    False, False
+                )
+        metadata_seconds = perf_counter() - phase_started
+
+        LOGGER.info(
+            "PERF postprocess "
+            f"tile={self.tile_id} copy_s={copy_seconds:.3f} "
+            f"metadata_s={metadata_seconds:.3f} "
+            f"total_s={perf_counter() - total_started:.3f}"
+        )

@@ -1,4 +1,5 @@
-from typing import Optional
+from time import perf_counter
+from typing import Optional, Sequence
 
 import numpy as np
 from numpy.ma import MaskedArray
@@ -13,15 +14,39 @@ LOGGER = get_module_logger(__name__)
 
 
 def transform(
-    tile_id, window: Window, layer: Layer, source: Source, destination: Destination
+    tile_id,
+    window: Window,
+    layer: Layer,
+    source: Source,
+    destination: Destination,
+    additional_destinations: Sequence[Destination] = (),
+    setup_seconds: float = 0.0,
 ) -> Optional[str]:
-    """Read windows from input VRT, reproject, resample, transform and write to
-    destination."""
+    """Read, transform, and write one window, with coarse phase timings.
+
+    Exactly one DEBUG record ("PERF window") is emitted per window, with
+    the window's position and size, the array size as read, and the time
+    spent opening the source (*setup_seconds*, measured by the caller),
+    reading and reprojecting, checking for data, calculating, converting
+    the data type and writing every output.
+    """
+    total_started = perf_counter()
     out_file: Optional[str] = None
 
-    def m_bytes(arr):
-        return arr.nbytes / 1000000
+    def perf(has_data, read_mb, data_check_s, calc_s=0.0, dtype_s=0.0, write_s=0.0):
+        LOGGER.debug(
+            "PERF window "
+            f"tile={tile_id} col_off={int(window.col_off)} "
+            f"row_off={int(window.row_off)} width={int(window.width)} "
+            f"height={int(window.height)} read_mb={read_mb:.1f} "
+            f"setup_s={setup_seconds:.3f} read_s={read_seconds:.3f} "
+            f"data_check_s={data_check_s:.3f} calc_s={calc_s:.3f} "
+            f"dtype_s={dtype_s:.3f} write_s={write_s:.3f} "
+            f"total_s={setup_seconds + perf_counter() - total_started:.3f} "
+            f"has_data={'true' if has_data else 'false'}"
+        )
 
+    phase_started = perf_counter()
     masked_array: MaskedArray = read_window(
         source.vrt,
         window,
@@ -31,30 +56,31 @@ def transform(
         layer.input_bands,
         tile_id,
     )
-    LOGGER.debug(
-        f"Masked Array size for tile {tile_id} when read: {m_bytes(masked_array)} MB"
-    )
+    read_seconds = perf_counter() - phase_started
+    read_mb = masked_array.nbytes / 1000000
 
-    if not block_has_data(masked_array, tile_id):
-        LOGGER.debug(f"{window} of tile {tile_id} has no data - skip")
+    phase_started = perf_counter()
+    has_data = block_has_data(masked_array, tile_id)
+    data_check_seconds = perf_counter() - phase_started
+    if not has_data:
         del masked_array
+        perf(False, read_mb, data_check_seconds)
         return out_file
 
-    LOGGER.debug(f"{window} of tile {tile_id} has data - continue")
-
+    phase_started = perf_counter()
     masked_array = calc(
         masked_array, window, layer.calc_string, destination.count, tile_id
     )
-    LOGGER.debug(
-        f"Masked Array size for tile {tile_id} after calc: {m_bytes(masked_array)} MB"
-    )
+    calc_seconds = perf_counter() - phase_started
+
+    phase_started = perf_counter()
     array: np.ndarray = set_datatype(
         masked_array, window, destination.no_data, destination.datatype, tile_id
     )
-    LOGGER.debug(
-        f"Array size for tile {tile_id} after set dtype: {m_bytes(masked_array)} MB"
-    )
+    dtype_seconds = perf_counter() - phase_started
     del masked_array
+
+    phase_started = perf_counter()
     out_file = write_window(
         tile_id,
         destination.tmp_dir,
@@ -64,5 +90,18 @@ def transform(
         window,
         destination.write_to_separate_files,
     )
+    for extra_destination in additional_destinations:
+        write_window(
+            tile_id,
+            extra_destination.tmp_dir,
+            extra_destination.uri,
+            extra_destination.profile,
+            array,
+            window,
+            extra_destination.write_to_separate_files,
+        )
+    write_seconds = perf_counter() - phase_started
     del array
+
+    perf(True, read_mb, data_check_seconds, calc_seconds, dtype_seconds, write_seconds)
     return out_file

@@ -4,7 +4,6 @@ import os
 import string
 import uuid
 from functools import lru_cache
-from math import floor
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -21,7 +20,6 @@ from gfw_pixetl import get_module_logger
 from gfw_pixetl.errors import _file_does_not_exist, retry_if_rasterio_error
 from gfw_pixetl.models.types import Bounds
 from gfw_pixetl.settings.gdal import get_gdal_env
-from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.utils.path import create_dir
 
 LOGGER = get_module_logger(__name__)
@@ -107,7 +105,7 @@ def fetch_metadata(src_uri) -> Tuple[BoundingBox, Dict[str, Any]]:
 
     except Exception as e:
         if _file_does_not_exist(e):
-            LOGGER.info(f"File does not exist {src_uri}")
+            LOGGER.debug(f"File does not exist {src_uri}")
             raise FileNotFoundError(f"File does not exist: {src_uri}")
         elif isinstance(e, rasterio.RasterioIOError):
             LOGGER.warning(
@@ -120,8 +118,7 @@ def fetch_metadata(src_uri) -> Tuple[BoundingBox, Dict[str, Any]]:
 
 
 def get_bucket(env: Optional[str] = None) -> str:
-    """compose bucket name based on environment."""
-
+    """Compose bucket name based on environment."""
     if not env and "ENV" in os.environ:
         env = os.environ["ENV"]
     else:
@@ -131,20 +128,6 @@ def get_bucket(env: Optional[str] = None) -> str:
     if env != "production":
         bucket += f"-{env}"
     return bucket
-
-
-def available_memory_per_process_bytes() -> float:
-    return available_memory_per_process_mb() * 1000000
-
-
-def available_memory_per_process_mb() -> float:
-    mem = GLOBALS.max_mem / GLOBALS.workers
-    LOGGER.info(f"Available memory per worker set to {mem} MB")
-    return mem
-
-
-def get_co_workers() -> int:
-    return max(1, floor(GLOBALS.num_processes / GLOBALS.workers))
 
 
 def snapped_window(window: Window):
@@ -162,7 +145,6 @@ def snapped_window(window: Window):
 
 def world_bounds(crs: CRS) -> Bounds:
     """Get world bounds for given CRT."""
-
     from_crs = CRS(4326)
 
     proj = Transformer.from_crs(from_crs, crs, always_xy=True)
@@ -238,7 +220,6 @@ def _count_with_letters():
 @lru_cache(typed=False)
 def enumerate_bands(num_bands: int) -> List[str]:
     """Return a variable name for each of num_bands."""
-
     if not isinstance(num_bands, int):
         raise ValueError(
             "num_bands must be an int... you're asking for an infinite loop!"

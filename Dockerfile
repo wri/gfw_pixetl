@@ -9,6 +9,19 @@ ENV DIR=/usr/local/app \
     UV_PYTHON_PREFERENCE=only-managed \
     PATH="/.venv/bin:/usr/local/bin:/usr/bin:/bin"
 
+# These are needed to prevent numpy, pandas, and other packages from trying to
+# use multiple threads, which can cause deadlocks after forking
+ENV OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1
+
+# GDAL runs a few threads per raster tile (RASTER_TILE_GDAL_THREADS). glibc
+# otherwise gives threads up to 8 memory pools (arenas) per core, and a
+# process whose threads allocate and free large buffers can keep far more
+# resident memory than it is using. Two arenas per process keeps that bounded.
+ENV MALLOC_ARENA_MAX=2
+
 ARG ENV
 
 # ── System dependencies ────────────────────────────────────────────────────────
