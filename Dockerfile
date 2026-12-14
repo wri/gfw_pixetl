@@ -44,7 +44,7 @@ RUN grep -rlZ "apache.jfrog.io/artifactory/arrow" /etc/apt/sources.list.d 2>/dev
     && rm -rf /var/lib/apt/lists/*
 
 # ── Install UV ─────────────────────────────────────────────────────────────────
-COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.14 /uv /usr/local/bin/uv
 
 # ── Install UV-managed Python 3.12 ────────────────────────────────────────────
 RUN uv python install 3.12
