@@ -135,10 +135,11 @@ def copy_fixtures():
 def isolated_work_dir(tmp_path, monkeypatch):
     """Run each test in a pytest-owned temporary working directory.
 
-    PixETL creates tile and source work directories relative to the current
-    working directory. Isolating the cwd gives every test its own workspace
-    without deleting unrelated files from the system temporary directory.
-    Pytest owns the lifetime and cleanup of ``tmp_path``.
+    PixETL creates tile and source work directories relative to the
+    current working directory. Isolating the cwd gives every test its
+    own workspace without deleting unrelated files from the system
+    temporary directory. Pytest owns the lifetime and cleanup of
+    ``tmp_path``.
     """
     monkeypatch.chdir(tmp_path)
     yield tmp_path
@@ -214,12 +215,12 @@ def sample_vector_data():
     dataset = "some_dataset"
     version = "v4"
 
-    db_url = URL(
+    db_url = URL.create(
         "postgresql+psycopg2",
         host=GLOBALS.db_host,
         port=GLOBALS.db_port,
         username=GLOBALS.db_username,
-        password=GLOBALS.db_password,
+        password=str(GLOBALS.db_password) if GLOBALS.db_password else None,
         database=GLOBALS.db_name,
     )
 

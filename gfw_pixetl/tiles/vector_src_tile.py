@@ -43,7 +43,7 @@ def _get_engine() -> Engine:
     first use."""
     global _ENGINE
     if _ENGINE is None:
-        db_url: URL = URL(
+        db_url: URL = URL.create(
             "postgresql+psycopg2",
             host=GLOBALS.db_host,
             port=GLOBALS.db_port,
@@ -144,9 +144,7 @@ class VectorSrcTile(Tile):
         return order
 
     def src_table(self) -> Table:
-        src_table: Table = table(self.src.table)
-        src_table.schema = self.src.schema
-        return src_table
+        return table(self.src.table, schema=self.src.schema)
 
     @retry(
         retry_on_exception=retry_if_db_fell_over,
@@ -179,27 +177,25 @@ class VectorSrcTile(Tile):
         engine = _get_engine()
 
         exists_sql = (
-            select([literal_column("1")])
+            select(literal_column("1"))
             .select_from(self.src_table())
             .where(self.intersect_filter())
             .limit(1)
         )
         score_sql = (
             select(
-                [
-                    literal_column("count(*)").label("feature_count"),
-                    literal_column(
-                        f"coalesce(sum(pg_column_size({GEOMETRY_COLUMN})), 0)"
-                    ).label("geometry_bytes"),
-                ]
+                literal_column("count(*)").label("feature_count"),
+                literal_column(
+                    f"coalesce(sum(pg_column_size({GEOMETRY_COLUMN})), 0)"
+                ).label("geometry_bytes"),
             )
             .select_from(self.src_table())
             .where(self.bbox_filter())
         )
 
-        with engine.begin() as conn:
-            exists = conn.execute(exists_sql).fetchone() is not None
-            row = conn.execute(score_sql).fetchone() if exists else None
+        with engine.connect() as conn:
+            exists = conn.execute(exists_sql).first() is not None
+            row = conn.execute(score_sql).first() if exists else None
 
         self.feature_count = int(row.feature_count) if row else 0
         self.geometry_bytes = int(row.geometry_bytes) if row else 0
@@ -242,10 +238,8 @@ class VectorSrcTile(Tile):
 
         sql = (
             select(
-                [
-                    val_column.label(self.layer.field),
-                    literal_column(GEOMETRY_COLUMN).label(GEOMETRY_COLUMN),
-                ]
+                val_column.label(self.layer.field),
+                literal_column(GEOMETRY_COLUMN).label(GEOMETRY_COLUMN),
             )
             .select_from(self.src_table())
             .where(self.intersect_filter())

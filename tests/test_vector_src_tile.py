@@ -4,15 +4,12 @@ import subprocess
 
 import geopandas
 from shapely.geometry import MultiPolygon, box
-from sqlalchemy.ext.declarative import declarative_base
 
 from gfw_pixetl.grids import LatLngGrid, grid_factory
 from gfw_pixetl.layers import VectorSrcLayer, layer_factory
 from gfw_pixetl.models.pydantic import LayerModel
 from gfw_pixetl.tiles import VectorSrcTile
 from gfw_pixetl.tiles.vector_src_tile import _clip_to_polygonal
-
-Base = declarative_base()
 
 base_vector_layer_dict = {
     "grid": "10/40000",
