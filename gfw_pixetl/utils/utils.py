@@ -100,7 +100,7 @@ def fetch_metadata(src_uri) -> Tuple[BoundingBox, Dict[str, Any]]:
 
     try:
         with rasterio.Env(**get_gdal_env()), rasterio.open(src_uri) as src:
-            LOGGER.info(f"In fetch_metadata. File {src_uri} exists")
+            LOGGER.debug(f"In fetch_metadata. File {src_uri} exists")
             return src.bounds, src.profile
 
     except Exception as e:
