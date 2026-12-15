@@ -349,7 +349,7 @@ class _UnpicklableWindowError(Exception):
 
 
 class _FailingWindowTile:
-    def _transform_window_in_current_process(self, window):
+    def _transform_window_in_current_process(self, window, on_progress=None):
         raise _UnpicklableWindowError("window exploded")
 
 
@@ -529,3 +529,58 @@ def test_copy_band_summaries_copies_stats_and_histogram_per_band():
     assert result["compression"] == "LZW"
     assert result["bands"][0] == {"stats": {"min": 1}, "histogram": {"count": 2}}
     assert result["bands"][1] == {"stats": {"min": 5}}
+
+
+def test_window_reports_progress_as_its_memory_becomes_resident(LAYER):
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    window = tile.windows()[0]
+    events = []
+
+    tile._transform_window_in_current_process(
+        window, on_progress=lambda phase, nbytes: events.append((phase, nbytes))
+    )
+
+    assert [phase for phase, _ in events] == ["read", "computed"]
+    read_bytes = events[0][1]
+    # At least the data array of every input band, as read.
+    pixels = int(window.width) * int(window.height)
+    assert read_bytes >= pixels * len(LAYER.input_bands)
+
+    for dst_format in tile.local_dst:
+        os.remove(tile.local_dst[dst_format].uri)
+
+
+def test_window_reservation_is_released_as_the_window_progresses(LAYER, monkeypatch):
+    """A window's reservation shrinks while it runs, instead of being held
+    on top of the memory it has already allocated."""
+    from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    reservation = tile._window_reservation_bytes()
+    log = []
+    monkeypatch.setattr(
+        MEMORY_ADMISSION,
+        "acquire_window",
+        lambda tile_id, index, size=None: log.append(("acquire", index, size)),
+    )
+    monkeypatch.setattr(
+        MEMORY_ADMISSION,
+        "release_window",
+        lambda size=None: log.append(("release", size)),
+    )
+
+    assert tile._process_windows_sequential() is True
+
+    acquired = sum(entry[2] for entry in log if entry[0] == "acquire")
+    released = sum(entry[1] for entry in log if entry[0] == "release")
+    assert acquired == released
+    windows = sum(1 for entry in log if entry[0] == "acquire")
+    assert windows == len(tile.windows())
+    # Each window with data releases in two steps (after its read, then
+    # after its calc), not in one lump when it finishes.
+    releases = [entry[1] for entry in log if entry[0] == "release"]
+    assert len(releases) > windows
+    assert all(0 < size <= reservation for size in releases)
+
+    for dst_format in tile.local_dst:
+        os.remove(tile.local_dst[dst_format].uri)

@@ -5,7 +5,7 @@ import traceback
 from math import floor, sqrt
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 import rasterio
@@ -67,8 +67,14 @@ def _persistent_window_worker(
     tile = dill.loads(tile_bytes)
 
     for window_index, window in enumerate(windows):
+
+        def report_progress(phase: str, nbytes: int, index: int = window_index):
+            result_queue.put(("progress", index, (phase, nbytes)))
+
         try:
-            result = tile._transform_window_in_current_process(window)
+            result = tile._transform_window_in_current_process(
+                window, on_progress=report_progress
+            )
         except Exception as exc:
             result_queue.put(
                 (
@@ -305,7 +311,12 @@ class RasterSrcTile(Tile):
 
         The child isolates native GDAL/Rasterio state for the tile
         lifetime; window admission reserves memory before each window
-        begins.
+        begins. The reservation covers memory the window has not allocated
+        yet, so it shrinks as the child reports progress: by the bytes it
+        read once the inputs are in memory, and to nothing once the calc
+        (the window's peak) is done. Until then admission would count the
+        window's resident memory twice, in the cgroup working set and in
+        the reservation.
         """
         import dill
 
@@ -356,7 +367,8 @@ class RasterSrcTile(Tile):
             MEMORY_ADMISSION.acquire_window(self.tile_id, 0, window_reserved)
             worker.start()
 
-            for received in range(len(windows)):
+            received = 0
+            while received < len(windows):
                 while True:
                     try:
                         kind, window_index, payload = result_queue.get(timeout=1)
@@ -368,6 +380,21 @@ class RasterSrcTile(Tile):
                             f"Window worker for tile {self.tile_id}", worker.exitcode
                         )
 
+                if kind == "progress":
+                    # The window's memory is now (partly) resident and so
+                    # counted in the cgroup working set; holding the
+                    # reservation for it as well would count it twice.
+                    phase, nbytes = payload
+                    if window_reserved:
+                        if phase == "computed":
+                            released = window_reserved
+                        else:
+                            released = min(int(nbytes), window_reserved)
+                        MEMORY_ADMISSION.release_window(released)
+                        window_reserved -= released
+                    continue
+
+                received += 1
                 if window_reserved:
                     MEMORY_ADMISSION.release_window(window_reserved)
                     window_reserved = 0
@@ -385,7 +412,7 @@ class RasterSrcTile(Tile):
                     MEMORY_ADMISSION.commit_tile_reservation()
                     first_window = False
 
-                if received + 1 == len(windows):
+                if received == len(windows):
                     command_queue.put("stop")
                     continue
 
@@ -420,7 +447,10 @@ class RasterSrcTile(Tile):
         return any(value is not None for value in out_files)
 
     def _transform_window_in_current_process(
-        self, window: Window, write_to_seperate_files=False
+        self,
+        window: Window,
+        write_to_seperate_files=False,
+        on_progress: Optional[Callable[[str, int], None]] = None,
     ) -> Optional[str]:
         """Transform one window in the current (already spawned) process."""
         # Create and close all GDAL-backed objects in the child process.  The
@@ -460,6 +490,7 @@ class RasterSrcTile(Tile):
                     destination,
                     additional_destinations=additional_destinations,
                     setup_seconds=setup_seconds,
+                    on_progress=on_progress,
                 )
         finally:
             vrt.close()
