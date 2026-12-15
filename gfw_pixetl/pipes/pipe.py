@@ -1,3 +1,4 @@
+import copy
 from abc import ABC, abstractmethod
 from typing import Iterator, List, Optional, Set, Tuple
 
@@ -106,12 +107,15 @@ class Pipe(ABC):
                 and tile.status == "pending"
                 and all([tile.dst[fmt].exists() for fmt in tile.dst.keys()])
             ):
+                # Every format is described from the default format's
+                # file, so one gdalinfo call (and one stats scan) is enough.
+                metadata = get_metadata(
+                    tile.dst[tile.default_format].url,
+                    tile.layer.compute_stats,
+                    tile.layer.compute_histogram,
+                ).dict()
                 for dst_format in tile.dst.keys():
-                    tile.metadata[dst_format] = get_metadata(
-                        tile.dst[tile.default_format].url,
-                        tile.layer.compute_stats,
-                        tile.layer.compute_histogram,
-                    ).dict()
+                    tile.metadata[dst_format] = copy.deepcopy(metadata)
                 tile.status = "existing"
                 LOGGER.debug(f"Tile {tile} already in destination. Skip processing.")
             yield tile

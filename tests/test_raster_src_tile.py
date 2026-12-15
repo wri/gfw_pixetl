@@ -477,3 +477,55 @@ def test_threaded_transform_matches_single_threaded(LAYER, monkeypatch):
         tile.remove_work_dir()
 
     np.testing.assert_array_equal(outputs[1], outputs[2])
+
+
+def test_postprocessing_scans_stats_once_for_all_formats(LAYER, monkeypatch):
+    """Both output formats hold the same pixels: one stats scan serves both."""
+    import gfw_pixetl.sources as sources
+    from gfw_pixetl.utils.gdal import get_metadata
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    monkeypatch.setattr(tile.layer, "compute_stats", True)
+    scans = []
+
+    def spy(uri, compute_stats=False, compute_histogram=False):
+        if compute_stats or compute_histogram:
+            scans.append(uri)
+        return get_metadata(uri, compute_stats, compute_histogram)
+
+    monkeypatch.setattr(sources, "get_metadata", spy)
+
+    tile.transform()
+
+    assert scans == [tile.local_dst[tile.default_format].uri]
+    geotiff_band = tile.metadata["geotiff"]["bands"][0]
+    gdal_geotiff_band = tile.metadata["gdal-geotiff"]["bands"][0]
+    assert geotiff_band["stats"] is not None
+    assert gdal_geotiff_band["stats"] == geotiff_band["stats"]
+    # The copied statistics are what a scan of the other file would give.
+    direct = get_metadata(tile.local_dst["gdal-geotiff"].uri, True).dict()
+    assert direct["bands"][0]["stats"] == gdal_geotiff_band["stats"]
+    # Structural metadata still comes from each file.
+    assert tile.metadata["gdal-geotiff"]["compression"] == direct["compression"]
+
+    for dst_format in tile.local_dst:
+        os.remove(tile.local_dst[dst_format].uri)
+
+
+def test_copy_band_summaries_copies_stats_and_histogram_per_band():
+    from gfw_pixetl.tiles.tile import copy_band_summaries
+
+    structural = {"compression": "LZW", "bands": [{"stats": None}, {"stats": None}]}
+    scanned = {
+        "compression": "DEFLATE",
+        "bands": [
+            {"stats": {"min": 1}, "histogram": {"count": 2}},
+            {"stats": {"min": 5}, "histogram": None},
+        ],
+    }
+
+    result = copy_band_summaries(structural, scanned)
+
+    assert result["compression"] == "LZW"
+    assert result["bands"][0] == {"stats": {"min": 1}, "histogram": {"count": 2}}
+    assert result["bands"][1] == {"stats": {"min": 5}}

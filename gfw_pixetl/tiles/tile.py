@@ -6,7 +6,7 @@ import traceback
 from abc import ABC
 from multiprocessing.connection import wait
 from time import perf_counter
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import rasterio
 from rasterio.coords import BoundingBox
@@ -29,6 +29,24 @@ LOGGER = get_module_logger(__name__)
 
 stats_ext = ".aux.xml"  # Extension of stats sidecar gdalinfo -stats creates
 _COPY_CONTEXT = mp.get_context("spawn")
+
+
+def copy_band_summaries(
+    metadata: Dict[str, Any], scanned: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Return *metadata* with each band's stats and histogram taken from
+    *scanned*, the metadata of another output format of the same tile.
+
+    The output formats hold the same pixels, so a statistics scan of one
+    applies to all of them.
+    """
+    bands = metadata.get("bands") or []
+    scanned_bands = scanned.get("bands") or []
+    for band, scanned_band in zip(bands, scanned_bands):
+        for key in ("stats", "histogram"):
+            if scanned_band.get(key) is not None:
+                band[key] = scanned_band[key]
+    return metadata
 
 
 def _copy_geotiff_target(
@@ -265,19 +283,29 @@ class Tile(ABC):
 
         # Structural metadata is cheap. Stats/histograms require full raster
         # scans, so only those opt-in paths are memory- and concurrency-gated.
+        # Every output format holds the same pixels, so scan one of them and
+        # copy its band statistics to the others.
         phase_started = perf_counter()
-        needs_stats_gate = self.layer.compute_stats or self.layer.compute_histogram
-        if needs_stats_gate:
+        compute_stats = self.layer.compute_stats
+        compute_histogram = self.layer.compute_histogram
+        formats = list(self.local_dst.keys())
+        scanned = (
+            self.default_format if self.default_format in self.local_dst else formats[0]
+        )
+        if compute_stats or compute_histogram:
             with MEMORY_ADMISSION.stats_slot(self.tile_id):
-                for dst_format in self.local_dst.keys():
-                    self.metadata[dst_format] = self.local_dst[dst_format].metadata(
-                        self.layer.compute_stats, self.layer.compute_histogram
-                    )
-        else:
-            for dst_format in self.local_dst.keys():
-                self.metadata[dst_format] = self.local_dst[dst_format].metadata(
-                    False, False
+                self.metadata[scanned] = self.local_dst[scanned].metadata(
+                    compute_stats, compute_histogram
                 )
+        else:
+            self.metadata[scanned] = self.local_dst[scanned].metadata(False, False)
+        for dst_format in formats:
+            if dst_format == scanned:
+                continue
+            self.metadata[dst_format] = copy_band_summaries(
+                self.local_dst[dst_format].metadata(False, False),
+                self.metadata[scanned],
+            )
         metadata_seconds = perf_counter() - phase_started
 
         LOGGER.info(
