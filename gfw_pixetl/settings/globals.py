@@ -301,22 +301,16 @@ class Globals(EnvSettings):
         description="Memory reserved atomically before dispatching each raster window.",
     )
     raster_stats_reservation_gib: float = Field(
-        6.0,
+        1.0,
         description="Memory reserved atomically for one concurrent GDAL "
         "stats/histogram scan (see MemoryAdmissionController.stats_slot()). "
         "Concurrency of stats scans is bounded by this reservation against "
-        "real memory headroom, not by a fixed scan count. Derived from a "
-        "run with up to 32 concurrent scans: cgroup memory climbed from "
-        "~274GiB to ~546GiB as concurrently active scans rose from roughly "
-        "1 to 32, a linear fit giving ~8-10GiB marginal memory per "
-        "concurrently active scan (depending on which portion of the ramp "
-        "is fit). The default of 6GiB is deliberately below that measured "
-        "range, trading margin for scan concurrency; it was halved from an "
-        "earlier 12GiB, which carried margin above the range. One "
-        "dataset's data (RADD alerts, uint16, 10/100000 grid) blended with "
-        "other concurrent transform activity in the same run, not an "
-        "isolated measurement -- a reasonable starting point, not a "
-        "validated number for every dataset/dtype.",
+        "real memory headroom, not by a fixed scan count. A scan is one "
+        "gdalinfo process whose block cache is bounded by "
+        "gdalinfo_cachemax_mb (256 MB by default), so 1 GiB covers the "
+        "cache plus the process itself with margin. It was 6 GiB while "
+        "gdalinfo ran with GDAL's default cache of 5% of RAM, when one scan "
+        "measured 8-10 GiB; raise it together with gdalinfo_cachemax_mb.",
     )
     gdalinfo_cachemax_mb: PositiveInt = Field(
         256,
