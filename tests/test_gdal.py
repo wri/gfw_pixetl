@@ -1,6 +1,10 @@
+from unittest import mock
+
 import pytest
 
+import gfw_pixetl.utils.gdal as gdal_utils
 from gfw_pixetl.data_type import DataTypeEnum
+from gfw_pixetl.settings.globals import GLOBALS
 from gfw_pixetl.utils.gdal import get_metadata
 from tests.conftest import TILE_4_PATH
 
@@ -38,3 +42,23 @@ def test_get_metadata():
     assert (
         sum(metadata.bands[0].histogram.buckets) > 12000000
     )  # no data values are not included in histogram and we hence don't know the exact number of data pixels
+
+
+def test_get_metadata_scans_once_with_bounded_cache():
+    calls = []
+    real_run = gdal_utils.run_gdal_subcommand
+
+    def spy(cmd, env=None):
+        calls.append((list(cmd), dict(env or {})))
+        return real_run(cmd, env=env)
+
+    with mock.patch.object(gdal_utils, "run_gdal_subcommand", side_effect=spy):
+        metadata = get_metadata(TILE_4_PATH, True)
+
+    cmd, env = calls[0]
+    assert "-stats" in cmd
+    # -mm would read the whole raster a second time for values we don't use.
+    assert "-mm" not in cmd
+    assert env["GDAL_CACHEMAX"] == str(GLOBALS.gdalinfo_cachemax_mb)
+    assert metadata.bands[0].stats.min == 1.0
+    assert metadata.bands[0].stats.max == 4.0

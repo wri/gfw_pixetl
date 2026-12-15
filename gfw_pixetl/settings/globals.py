@@ -318,6 +318,15 @@ class Globals(EnvSettings):
         "isolated measurement -- a reasonable starting point, not a "
         "validated number for every dataset/dtype.",
     )
+    gdalinfo_cachemax_mb: PositiveInt = Field(
+        256,
+        description="GDAL_CACHEMAX, in MB, for the gdalinfo subprocess that "
+        "reads tile metadata and computes statistics and histograms. A stats "
+        "scan reads each block once, so a large block cache does not speed "
+        "it up; without a bound GDAL caches up to 5% of the host's RAM per "
+        "scan (about 9 GiB on a 192 GiB instance), all of which stays "
+        "resident until the scan ends.",
+    )
     memory_admission_poll_seconds: float = Field(
         1.0, description="Polling interval while memory admission is throttled."
     )
