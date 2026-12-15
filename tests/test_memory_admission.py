@@ -326,3 +326,16 @@ def test_remove_status_file(tmp_path):
     remove_status_file(str(status))
     assert not status.exists()
     remove_status_file(str(status))  # already gone: no error
+
+
+def test_active_tile_count_is_none_when_disabled_and_counts_slots_when_enabled(
+    tmp_path, monkeypatch
+):
+    assert MemoryAdmissionController().active_tile_count() is None
+
+    controller = _controller(tmp_path, monkeypatch, current_gib=1)
+    assert controller.active_tile_count() == 0
+    with controller.tile_slot("a"):
+        with controller.tile_slot("b"):
+            assert controller.active_tile_count() == 2
+    assert controller.active_tile_count() == 0

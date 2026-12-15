@@ -584,3 +584,75 @@ def test_window_reservation_is_released_as_the_window_progresses(LAYER, monkeypa
 
     for dst_format in tile.local_dst:
         os.remove(tile.local_dst[dst_format].uri)
+
+
+class _ThreadReportingTile:
+    gdal_threads = 1
+
+    def _transform_window_in_current_process(self, window, on_progress=None):
+        # The window's "result" is the thread count it ran with.
+        return self.gdal_threads
+
+
+def test_window_worker_applies_thread_count_sent_with_each_window():
+    import queue as queue_module
+
+    import dill
+    from rasterio.windows import Window
+
+    from gfw_pixetl.tiles.raster_src_tile import _persistent_window_worker
+
+    results = queue_module.Queue()
+    commands = queue_module.Queue()
+    commands.put(("continue", 3))
+    commands.put(("continue", 1))
+    commands.put("stop")
+
+    _persistent_window_worker(
+        results,
+        commands,
+        dill.dumps(_ThreadReportingTile()),
+        [Window(0, 0, 1, 1)] * 3,
+        4,
+    )
+
+    seen = [results.get_nowait()[2] for _ in range(3)]
+    assert seen == [4, 3, 1]
+
+
+@pytest.mark.parametrize(
+    "active, expected", [(48, 1), (24, 2), (20, 2), (12, 4), (3, 4), (1, 4)]
+)
+def test_window_gdal_threads_spread_vcpus_over_active_tiles(
+    LAYER, monkeypatch, active, expected
+):
+    import gfw_pixetl.settings.globals as globals_module
+    from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    monkeypatch.setattr(globals_module, "available_cpu_count", lambda: 48)
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", None)
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads_max", 4)
+    monkeypatch.setattr(GLOBALS, "allocated_vcpus", None)
+    monkeypatch.setattr(MEMORY_ADMISSION, "active_tile_count", lambda: active)
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+
+    assert tile._window_gdal_threads() == expected
+
+
+def test_window_gdal_threads_keeps_fixed_or_static_setting(LAYER, monkeypatch):
+    from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    tile.gdal_threads = 2
+
+    # Admission off: no live count, so the pipe's static choice stands.
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", None)
+    monkeypatch.setattr(MEMORY_ADMISSION, "active_tile_count", lambda: None)
+    assert tile._window_gdal_threads() == 2
+
+    # An explicit RASTER_TILE_GDAL_THREADS always wins.
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", 3)
+    monkeypatch.setattr(MEMORY_ADMISSION, "active_tile_count", lambda: 1)
+    assert tile._window_gdal_threads() == 3

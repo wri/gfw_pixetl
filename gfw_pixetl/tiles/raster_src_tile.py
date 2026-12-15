@@ -49,7 +49,11 @@ def _gdal_cache_size(block_byte_size: int, max_blocks: int) -> int:
 
 
 def _persistent_window_worker(
-    result_queue, command_queue, tile_bytes: bytes, windows: List[Window]
+    result_queue,
+    command_queue,
+    tile_bytes: bytes,
+    windows: List[Window],
+    gdal_threads: Optional[int] = None,
 ) -> None:
     """Process all windows for one tile in one spawned interpreter.
 
@@ -58,6 +62,10 @@ def _persistent_window_worker(
     pickleable. GDAL objects are created only after spawn, and the
     process exits when the tile is complete so native allocations are
     reclaimed at the tile boundary.
+
+    *gdal_threads* is the GDAL thread count for the first window; the
+    parent sends the count for each later window with its "continue"
+    command, as ("continue", threads).
     """
     import dill
 
@@ -65,6 +73,8 @@ def _persistent_window_worker(
 
     configure_worker_logging("INFO")
     tile = dill.loads(tile_bytes)
+    if gdal_threads is not None:
+        tile.gdal_threads = gdal_threads
 
     for window_index, window in enumerate(windows):
 
@@ -90,7 +100,9 @@ def _persistent_window_worker(
         command = command_queue.get()
         if command == "stop":
             return
-        if command != "continue":
+        if isinstance(command, tuple) and command[0] == "continue":
+            tile.gdal_threads = command[1]
+        elif command != "continue":
             raise RuntimeError(f"Unknown persistent-worker command: {command!r}")
 
 
@@ -335,7 +347,13 @@ class RasterSrcTile(Tile):
         command_queue = ctx.Queue()
         worker = ctx.Process(
             target=_persistent_window_worker,
-            args=(result_queue, command_queue, dill.dumps(self), windows),
+            args=(
+                result_queue,
+                command_queue,
+                dill.dumps(self),
+                windows,
+                self._window_gdal_threads(),
+            ),
             name=f"window-worker-{self.tile_id}",
         )
         out_files = []
@@ -421,7 +439,7 @@ class RasterSrcTile(Tile):
                     self.tile_id, window_index + 1, reservation_bytes
                 )
                 window_reserved = reservation_bytes
-                command_queue.put("continue")
+                command_queue.put(("continue", self._window_gdal_threads()))
 
             worker.join(timeout=60)
             if worker.is_alive():
@@ -445,6 +463,28 @@ class RasterSrcTile(Tile):
             command_queue.join_thread()
 
         return any(value is not None for value in out_files)
+
+    def _window_gdal_threads(self) -> int:
+        """GDAL threads for this tile's next window.
+
+        Spreads the job's vCPUs over the tiles transforming right now,
+        not over the worker count fixed when the pipe started: once most
+        tiles are done, the remaining ones use the idle cores (up to
+        RASTER_TILE_GDAL_THREADS_MAX each). Chosen per window, so a tile
+        started mid-run gives threads back as others start. A fixed
+        RASTER_TILE_GDAL_THREADS, or admission being off (no count of
+        active tiles), keeps the tile's own setting.
+        """
+        if GLOBALS.raster_tile_gdal_threads:
+            return GLOBALS.raster_tile_gdal_threads
+        active = MEMORY_ADMISSION.active_tile_count()
+        if not active:
+            return self.gdal_threads
+        return default_gdal_threads_per_tile(
+            active,
+            GLOBALS.allocated_vcpus,
+            GLOBALS.raster_tile_gdal_threads_max,
+        )
 
     def _transform_window_in_current_process(
         self,

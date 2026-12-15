@@ -316,6 +316,13 @@ class MemoryAdmissionController:
             limit / GIB,
         )
 
+    def active_tile_count(self) -> Optional[int]:
+        """Tiles currently inside tile_slot() in any process, or None when
+        admission is disabled (and so not counting)."""
+        if not self.enabled:
+            return None
+        return int(self._active_tiles.value)
+
     def held_startup_reservation_bytes(self) -> int:
         """Bytes of tile startup reservation this process currently holds."""
         if not self.enabled or not self._local_reservation_held:

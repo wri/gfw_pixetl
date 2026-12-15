@@ -60,7 +60,16 @@ class RasterPipe(Pipe):
         gdal_threads = self._gdal_threads_per_tile(workers)
         LOGGER.info(
             f"Transforming tiles with {workers} workers, "
-            f"{gdal_threads} GDAL thread(s) per tile"
+            f"{gdal_threads} GDAL thread(s) per tile while all are busy"
+            + (
+                ""
+                if GLOBALS.raster_tile_gdal_threads
+                or not GLOBALS.memory_admission_enabled
+                else (
+                    ", up to "
+                    f"{GLOBALS.raster_tile_gdal_threads_max} as fewer tiles remain"
+                )
+            )
         )
 
         return (
