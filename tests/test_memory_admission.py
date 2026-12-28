@@ -2,7 +2,11 @@ import os
 import threading
 import time
 
-from gfw_pixetl.memory_admission import GIB, MemoryAdmissionController
+from gfw_pixetl.memory_admission import (
+    GIB,
+    MemoryAdmissionController,
+    WindowReservation,
+)
 
 
 def _write(path, value):
@@ -339,3 +343,17 @@ def test_active_tile_count_is_none_when_disabled_and_counts_slots_when_enabled(
         with controller.tile_slot("b"):
             assert controller.active_tile_count() == 2
     assert controller.active_tile_count() == 0
+
+
+def test_window_reservation_shrinks_and_never_over_releases(tmp_path, monkeypatch):
+    controller = _controller(tmp_path, monkeypatch, current_gib=1)
+    controller.acquire_window("a", 0, 3 * GIB)
+    controller.acquire_window("b", 0, 2 * GIB)
+    reservation = WindowReservation(controller, 3 * GIB)
+
+    reservation.shrink(GIB)
+    assert controller._reserved_bytes.value == 4 * GIB
+    reservation.shrink(10 * GIB)  # clamped to what "a" still holds
+    assert controller._reserved_bytes.value == 2 * GIB
+    reservation.release()  # nothing left: no-op
+    assert controller._reserved_bytes.value == 2 * GIB

@@ -537,7 +537,7 @@ def test_window_reports_progress_as_its_memory_becomes_resident(LAYER):
     events = []
 
     tile._transform_window_in_current_process(
-        window, on_progress=lambda phase, nbytes: events.append((phase, nbytes))
+        window, on_progress=lambda phase, nbytes=0: events.append((phase, nbytes))
     )
 
     assert [phase for phase, _ in events] == ["read", "computed"]
@@ -551,8 +551,8 @@ def test_window_reports_progress_as_its_memory_becomes_resident(LAYER):
 
 
 def test_window_reservation_is_released_as_the_window_progresses(LAYER, monkeypatch):
-    """A window's reservation shrinks while it runs, instead of being held
-    on top of the memory it has already allocated."""
+    """A window's reservation shrinks while it runs, instead of being held on
+    top of the memory it has already allocated."""
     from gfw_pixetl.memory_admission import MEMORY_ADMISSION
 
     tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
