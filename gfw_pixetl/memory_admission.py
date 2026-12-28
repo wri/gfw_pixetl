@@ -316,6 +316,13 @@ class MemoryAdmissionController:
             limit / GIB,
         )
 
+    def active_tile_count(self) -> Optional[int]:
+        """Tiles currently inside tile_slot() in any process, or None when
+        admission is disabled (and so not counting)."""
+        if not self.enabled:
+            return None
+        return int(self._active_tiles.value)
+
     def held_startup_reservation_bytes(self) -> int:
         """Bytes of tile startup reservation this process currently holds."""
         if not self.enabled or not self._local_reservation_held:
@@ -513,10 +520,10 @@ class MemoryAdmissionController:
             time.sleep(self.poll_seconds)
 
     def release_window(self, reservation_bytes: Optional[int] = None) -> None:
-        """Release one executing-window reservation.
+        """Release all or part of one executing-window reservation.
 
-        ``reservation_bytes`` must match what the corresponding
-        acquire_window() call actually reserved -- defaults to
+        The releases for a window must add up to what its acquire_window()
+        call reserved (WindowReservation keeps count) -- defaults to
         ``self.window_reservation_bytes`` to match acquire_window()'s own
         default, for callers that don't pass a specific size.
         """
@@ -653,6 +660,33 @@ class MemoryAdmissionController:
                 with self._lock:
                     self._stats_waiting.value = max(0, self._stats_waiting.value - 1)
                     self._write_status_locked()
+
+
+@dataclasses.dataclass
+class WindowReservation:
+    """The part of a window's acquired reservation that is still held.
+
+    Shrink it as the window's memory becomes resident: from then on the
+    cgroup working set counts that memory, and holding the reservation
+    too would count it twice.
+    """
+
+    controller: MemoryAdmissionController
+    held_bytes: int
+
+    def shrink(self, nbytes: int) -> None:
+        """Release up to *nbytes*, never more than is still held."""
+        released = min(nbytes, self.held_bytes)
+        if released > 0:
+            self.controller.release_window(released)
+            self.held_bytes -= released
+
+    def release(self) -> None:
+        """Release whatever is still held.
+
+        Safe to call repeatedly.
+        """
+        self.shrink(self.held_bytes)
 
 
 MEMORY_ADMISSION = MemoryAdmissionController()

@@ -349,7 +349,7 @@ class _UnpicklableWindowError(Exception):
 
 
 class _FailingWindowTile:
-    def _transform_window_in_current_process(self, window):
+    def _transform_window_in_current_process(self, window, on_progress=None):
         raise _UnpicklableWindowError("window exploded")
 
 
@@ -477,3 +477,182 @@ def test_threaded_transform_matches_single_threaded(LAYER, monkeypatch):
         tile.remove_work_dir()
 
     np.testing.assert_array_equal(outputs[1], outputs[2])
+
+
+def test_postprocessing_scans_stats_once_for_all_formats(LAYER, monkeypatch):
+    """Both output formats hold the same pixels: one stats scan serves both."""
+    import gfw_pixetl.sources as sources
+    from gfw_pixetl.utils.gdal import get_metadata
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    monkeypatch.setattr(tile.layer, "compute_stats", True)
+    scans = []
+
+    def spy(uri, compute_stats=False, compute_histogram=False):
+        if compute_stats or compute_histogram:
+            scans.append(uri)
+        return get_metadata(uri, compute_stats, compute_histogram)
+
+    monkeypatch.setattr(sources, "get_metadata", spy)
+
+    tile.transform()
+
+    assert scans == [tile.local_dst[tile.default_format].uri]
+    geotiff_band = tile.metadata["geotiff"]["bands"][0]
+    gdal_geotiff_band = tile.metadata["gdal-geotiff"]["bands"][0]
+    assert geotiff_band["stats"] is not None
+    assert gdal_geotiff_band["stats"] == geotiff_band["stats"]
+    # The copied statistics are what a scan of the other file would give.
+    direct = get_metadata(tile.local_dst["gdal-geotiff"].uri, True).dict()
+    assert direct["bands"][0]["stats"] == gdal_geotiff_band["stats"]
+    # Structural metadata still comes from each file.
+    assert tile.metadata["gdal-geotiff"]["compression"] == direct["compression"]
+
+    for dst_format in tile.local_dst:
+        os.remove(tile.local_dst[dst_format].uri)
+
+
+def test_copy_band_summaries_copies_stats_and_histogram_per_band():
+    from gfw_pixetl.tiles.tile import copy_band_summaries
+
+    structural = {"compression": "LZW", "bands": [{"stats": None}, {"stats": None}]}
+    scanned = {
+        "compression": "DEFLATE",
+        "bands": [
+            {"stats": {"min": 1}, "histogram": {"count": 2}},
+            {"stats": {"min": 5}, "histogram": None},
+        ],
+    }
+
+    result = copy_band_summaries(structural, scanned)
+
+    assert result["compression"] == "LZW"
+    assert result["bands"][0] == {"stats": {"min": 1}, "histogram": {"count": 2}}
+    assert result["bands"][1] == {"stats": {"min": 5}}
+
+
+def test_window_reports_progress_as_its_memory_becomes_resident(LAYER):
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    window = tile.windows()[0]
+    events = []
+
+    tile._transform_window_in_current_process(
+        window, on_progress=lambda phase, nbytes=0: events.append((phase, nbytes))
+    )
+
+    assert [phase for phase, _ in events] == ["read", "computed"]
+    read_bytes = events[0][1]
+    # At least the data array of every input band, as read.
+    pixels = int(window.width) * int(window.height)
+    assert read_bytes >= pixels * len(LAYER.input_bands)
+
+    for dst_format in tile.local_dst:
+        os.remove(tile.local_dst[dst_format].uri)
+
+
+def test_window_reservation_is_released_as_the_window_progresses(LAYER, monkeypatch):
+    """A window's reservation shrinks while it runs, instead of being held on
+    top of the memory it has already allocated."""
+    from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    reservation = tile._window_reservation_bytes()
+    log = []
+    monkeypatch.setattr(
+        MEMORY_ADMISSION,
+        "acquire_window",
+        lambda tile_id, index, size=None: log.append(("acquire", index, size)),
+    )
+    monkeypatch.setattr(
+        MEMORY_ADMISSION,
+        "release_window",
+        lambda size=None: log.append(("release", size)),
+    )
+
+    assert tile._process_windows_sequential() is True
+
+    acquired = sum(entry[2] for entry in log if entry[0] == "acquire")
+    released = sum(entry[1] for entry in log if entry[0] == "release")
+    assert acquired == released
+    windows = sum(1 for entry in log if entry[0] == "acquire")
+    assert windows == len(tile.windows())
+    # Each window with data releases in two steps (after its read, then
+    # after its calc), not in one lump when it finishes.
+    releases = [entry[1] for entry in log if entry[0] == "release"]
+    assert len(releases) > windows
+    assert all(0 < size <= reservation for size in releases)
+
+    for dst_format in tile.local_dst:
+        os.remove(tile.local_dst[dst_format].uri)
+
+
+class _ThreadReportingTile:
+    gdal_threads = 1
+
+    def _transform_window_in_current_process(self, window, on_progress=None):
+        # The window's "result" is the thread count it ran with.
+        return self.gdal_threads
+
+
+def test_window_worker_applies_thread_count_sent_with_each_window():
+    import queue as queue_module
+
+    import dill
+    from rasterio.windows import Window
+
+    from gfw_pixetl.tiles.raster_src_tile import _persistent_window_worker
+
+    results = queue_module.Queue()
+    commands = queue_module.Queue()
+    commands.put(("continue", 3))
+    commands.put(("continue", 1))
+    commands.put("stop")
+
+    _persistent_window_worker(
+        results,
+        commands,
+        dill.dumps(_ThreadReportingTile()),
+        [Window(0, 0, 1, 1)] * 3,
+        4,
+    )
+
+    seen = [results.get_nowait()[2] for _ in range(3)]
+    assert seen == [4, 3, 1]
+
+
+@pytest.mark.parametrize(
+    "active, expected", [(48, 1), (24, 2), (20, 2), (12, 4), (3, 4), (1, 4)]
+)
+def test_window_gdal_threads_spread_vcpus_over_active_tiles(
+    LAYER, monkeypatch, active, expected
+):
+    import gfw_pixetl.settings.globals as globals_module
+    from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    monkeypatch.setattr(globals_module, "available_cpu_count", lambda: 48)
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", None)
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads_max", 4)
+    monkeypatch.setattr(GLOBALS, "allocated_vcpus", None)
+    monkeypatch.setattr(MEMORY_ADMISSION, "active_tile_count", lambda: active)
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+
+    assert tile._window_gdal_threads() == expected
+
+
+def test_window_gdal_threads_keeps_fixed_or_static_setting(LAYER, monkeypatch):
+    from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+    from gfw_pixetl.settings.globals import GLOBALS
+
+    tile = RasterSrcTile("10N_010E", LAYER.grid, LAYER)
+    tile.gdal_threads = 2
+
+    # Admission off: no live count, so the pipe's static choice stands.
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", None)
+    monkeypatch.setattr(MEMORY_ADMISSION, "active_tile_count", lambda: None)
+    assert tile._window_gdal_threads() == 2
+
+    # An explicit RASTER_TILE_GDAL_THREADS always wins.
+    monkeypatch.setattr(GLOBALS, "raster_tile_gdal_threads", 3)
+    monkeypatch.setattr(MEMORY_ADMISSION, "active_tile_count", lambda: 1)
+    assert tile._window_gdal_threads() == 3

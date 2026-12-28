@@ -24,6 +24,7 @@ from gfw_pixetl.models.named_tuples import InputBandElement
 from gfw_pixetl.models.pydantic import Band, BandStats, Histogram, Metadata
 from gfw_pixetl.models.types import Bounds
 from gfw_pixetl.settings.gdal import get_gdal_env
+from gfw_pixetl.settings.globals import GLOBALS
 
 LOGGER = get_module_logger(__name__)
 
@@ -208,20 +209,32 @@ def get_metadata(
 ) -> Metadata:
     """Compute statistics and histogram using gdalinfo.
 
-    Parse statistics as Stats object
+    Parse statistics as Stats object.
+
+    Statistics come from ``-stats`` alone: it computes exact minimum,
+    maximum, mean and standard deviation in one pass. ``-mm`` would add a
+    second full pass for "computed" min/max values that are not used.
+
+    gdalinfo runs with a bounded block cache (GLOBALS.gdalinfo_cachemax_mb):
+    a scan reads each block once, and GDAL's default cache (5% of RAM)
+    would only add memory.
     """
 
     cmd: List[str] = ["gdalinfo", "-json"]
 
     if compute_stats:
-        cmd += ["-stats", "-mm"]
+        cmd += ["-stats"]
 
     if compute_histogram:
         cmd += ["-hist"]
 
     cmd += [uri]
 
-    o, e = run_gdal_subcommand(cmd)
+    env = get_gdal_env()
+    # A subprocess reads GDAL_CACHEMAX as a config option: a plain number
+    # below 100000 is MB.
+    env["GDAL_CACHEMAX"] = str(GLOBALS.gdalinfo_cachemax_mb)
+    o, e = run_gdal_subcommand(cmd, env=env)
 
     meta: Dict[str, Any] = json.loads(o)
     metadata = Metadata(

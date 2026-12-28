@@ -24,7 +24,7 @@ from gfw_pixetl.decorators import (
 )
 from gfw_pixetl.grids import Grid
 from gfw_pixetl.layers import RasterSrcLayer
-from gfw_pixetl.memory_admission import MEMORY_ADMISSION
+from gfw_pixetl.memory_admission import MEMORY_ADMISSION, WindowReservation
 from gfw_pixetl.models.enums import DstFormat
 from gfw_pixetl.models.named_tuples import InputBandElement
 from gfw_pixetl.models.types import Bounds
@@ -33,7 +33,7 @@ from gfw_pixetl.settings.globals import GLOBALS, default_gdal_threads_per_tile
 from gfw_pixetl.sources import RasterSource
 from gfw_pixetl.tiles import Tile
 from gfw_pixetl.tiles.utils.named_tuples import Destination, Layer, Source
-from gfw_pixetl.tiles.utils.transform import transform
+from gfw_pixetl.tiles.utils.transform import OnProgress, WindowPhase, transform
 from gfw_pixetl.utils import snapped_window
 from gfw_pixetl.utils.gdal import create_multiband_vrt, gdal_cachemax_env
 from gfw_pixetl.utils.utils import create_empty_file, fetch_metadata
@@ -49,7 +49,11 @@ def _gdal_cache_size(block_byte_size: int, max_blocks: int) -> int:
 
 
 def _persistent_window_worker(
-    result_queue, command_queue, tile_bytes: bytes, windows: List[Window]
+    result_queue,
+    command_queue,
+    tile_bytes: bytes,
+    windows: List[Window],
+    gdal_threads: Optional[int] = None,
 ) -> None:
     """Process all windows for one tile in one spawned interpreter.
 
@@ -58,6 +62,10 @@ def _persistent_window_worker(
     pickleable. GDAL objects are created only after spawn, and the
     process exits when the tile is complete so native allocations are
     reclaimed at the tile boundary.
+
+    *gdal_threads* is the GDAL thread count for the first window; the
+    parent sends the count for each later window with its "continue"
+    command, as ("continue", threads).
     """
     import dill
 
@@ -65,10 +73,17 @@ def _persistent_window_worker(
 
     configure_worker_logging("INFO")
     tile = dill.loads(tile_bytes)
+    if gdal_threads is not None:
+        tile.gdal_threads = gdal_threads
+
+    def report_progress(phase: WindowPhase, nbytes: int = 0) -> None:
+        result_queue.put((phase, window_index, nbytes))
 
     for window_index, window in enumerate(windows):
         try:
-            result = tile._transform_window_in_current_process(window)
+            result = tile._transform_window_in_current_process(
+                window, on_progress=report_progress
+            )
         except Exception as exc:
             result_queue.put(
                 (
@@ -84,7 +99,9 @@ def _persistent_window_worker(
         command = command_queue.get()
         if command == "stop":
             return
-        if command != "continue":
+        if isinstance(command, tuple) and command[0] == "continue":
+            tile.gdal_threads = command[1]
+        elif command != "continue":
             raise RuntimeError(f"Unknown persistent-worker command: {command!r}")
 
 
@@ -305,7 +322,8 @@ class RasterSrcTile(Tile):
 
         The child isolates native GDAL/Rasterio state for the tile
         lifetime; window admission reserves memory before each window
-        begins.
+        begins and shrinks that reservation as the window runs (see
+        _await_window()).
         """
         import dill
 
@@ -324,13 +342,18 @@ class RasterSrcTile(Tile):
         command_queue = ctx.Queue()
         worker = ctx.Process(
             target=_persistent_window_worker,
-            args=(result_queue, command_queue, dill.dumps(self), windows),
+            args=(
+                result_queue,
+                command_queue,
+                dill.dumps(self),
+                windows,
+                self._window_gdal_threads(),
+            ),
             name=f"window-worker-{self.tile_id}",
         )
         out_files = []
         first_window = True
-        # Bytes this process currently has reserved for the executing window.
-        window_reserved = 0
+        reservation = WindowReservation(MEMORY_ADMISSION, 0)
         # Same for every window of this tile (see _window_reservation_bytes():
         # it's derived from this tile's dtype/band count/target, none of
         # which vary window to window), computed once rather than
@@ -349,28 +372,18 @@ class RasterSrcTile(Tile):
             # Asking for a full window reservation on top of it is a
             # hold-and-wait: once startup reservations fill the headroom,
             # every admitted tile waits on window 0 and none can release.
-            window_reserved = max(
+            excess = max(
                 0,
                 reservation_bytes - MEMORY_ADMISSION.held_startup_reservation_bytes(),
             )
-            MEMORY_ADMISSION.acquire_window(self.tile_id, 0, window_reserved)
+            MEMORY_ADMISSION.acquire_window(self.tile_id, 0, excess)
+            reservation = WindowReservation(MEMORY_ADMISSION, excess)
             worker.start()
 
             for received in range(len(windows)):
-                while True:
-                    try:
-                        kind, window_index, payload = result_queue.get(timeout=1)
-                        break
-                    except queue.Empty:
-                        if worker.is_alive():
-                            continue
-                        raise exit_without_result_error(
-                            f"Window worker for tile {self.tile_id}", worker.exitcode
-                        )
-
-                if window_reserved:
-                    MEMORY_ADMISSION.release_window(window_reserved)
-                    window_reserved = 0
+                kind, window_index, payload = self._await_window(
+                    worker, result_queue, reservation
+                )
 
                 if kind == "error":
                     command_queue.put("stop")
@@ -393,8 +406,8 @@ class RasterSrcTile(Tile):
                 MEMORY_ADMISSION.acquire_window(
                     self.tile_id, window_index + 1, reservation_bytes
                 )
-                window_reserved = reservation_bytes
-                command_queue.put("continue")
+                reservation = WindowReservation(MEMORY_ADMISSION, reservation_bytes)
+                command_queue.put(("continue", self._window_gdal_threads()))
 
             worker.join(timeout=60)
             if worker.is_alive():
@@ -407,8 +420,7 @@ class RasterSrcTile(Tile):
                 )
         finally:
             MEMORY_ADMISSION.commit_tile_reservation()
-            if window_reserved:
-                MEMORY_ADMISSION.release_window(window_reserved)
+            reservation.release()
             if worker.is_alive():
                 worker.terminate()
                 worker.join(timeout=10)
@@ -419,8 +431,59 @@ class RasterSrcTile(Tile):
 
         return any(value is not None for value in out_files)
 
+    def _await_window(
+        self, worker, result_queue, reservation: WindowReservation
+    ) -> Tuple[str, int, Any]:
+        """Return the executing window's outcome: its "result" or "error".
+
+        Shrinks *reservation* as the window reports progress, and
+        releases what is left when the window ends.
+        """
+        while True:
+            try:
+                kind, window_index, payload = result_queue.get(timeout=1)
+            except queue.Empty:
+                if worker.is_alive():
+                    continue
+                raise exit_without_result_error(
+                    f"Window worker for tile {self.tile_id}", worker.exitcode
+                )
+
+            if kind == "read":
+                reservation.shrink(payload)
+            elif kind == "computed":
+                reservation.release()
+            else:
+                reservation.release()
+                return kind, window_index, payload
+
+    def _window_gdal_threads(self) -> int:
+        """GDAL threads for this tile's next window.
+
+        Spreads the job's vCPUs over the tiles transforming right now,
+        not over the worker count fixed when the pipe started: once most
+        tiles are done, the remaining ones use the idle cores (up to
+        RASTER_TILE_GDAL_THREADS_MAX each). Chosen per window, so a tile
+        started mid-run gives threads back as others start. A fixed
+        RASTER_TILE_GDAL_THREADS, or admission being off (no count of
+        active tiles), keeps the tile's own setting.
+        """
+        if GLOBALS.raster_tile_gdal_threads:
+            return GLOBALS.raster_tile_gdal_threads
+        active = MEMORY_ADMISSION.active_tile_count()
+        if not active:
+            return self.gdal_threads
+        return default_gdal_threads_per_tile(
+            active,
+            GLOBALS.allocated_vcpus,
+            GLOBALS.raster_tile_gdal_threads_max,
+        )
+
     def _transform_window_in_current_process(
-        self, window: Window, write_to_seperate_files=False
+        self,
+        window: Window,
+        write_to_seperate_files=False,
+        on_progress: Optional[OnProgress] = None,
     ) -> Optional[str]:
         """Transform one window in the current (already spawned) process."""
         # Create and close all GDAL-backed objects in the child process.  The
@@ -460,6 +523,7 @@ class RasterSrcTile(Tile):
                     destination,
                     additional_destinations=additional_destinations,
                     setup_seconds=setup_seconds,
+                    on_progress=on_progress,
                 )
         finally:
             vrt.close()

@@ -17,11 +17,12 @@ from gfw_pixetl.utils.cwd import set_cwd
 from gfw_pixetl.utils.gdal import create_vrt, run_gdal_subcommand
 from gfw_pixetl.utils.utils import (
     enumerate_bands,
+    fetch_metadata,
     get_bucket,
     intersection,
     world_bounds,
 )
-from tests.conftest import BUCKET, TILE_1_NAME, TILE_2_NAME
+from tests.conftest import BUCKET, TILE_1_NAME, TILE_2_NAME, TILE_4_PATH
 from tests.utils import compare_multipolygons
 
 os.environ["ENV"] = "test"
@@ -202,3 +203,13 @@ def test_enumerate_bands_unique():
 def test_enumerate_bands_invalid_num_bands():
     with pytest.raises(ValueError):
         enumerate_bands(None)  # noqa
+
+
+def test_fetch_metadata_logs_found_files_at_debug_only(caplog):
+    with caplog.at_level(logging.DEBUG, logger="gfw_pixetl.utils.utils"):
+        fetch_metadata(TILE_4_PATH)
+
+    found = [r for r in caplog.records if "In fetch_metadata" in r.getMessage()]
+    # Called once per source file and per tile: INFO would be thousands of
+    # lines per run.
+    assert [r.levelno for r in found] == [logging.DEBUG]

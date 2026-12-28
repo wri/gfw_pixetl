@@ -84,7 +84,7 @@ def test_memory_admission_defaults():
     assert config.memory_admission_resume_watermark == 0.75
     assert config.memory_admission_reservation_gib == 4.0
     assert config.memory_admission_window_reservation_gib == 4.0
-    assert config.raster_stats_reservation_gib == 6.0
+    assert config.raster_stats_reservation_gib == 1.0
     assert config.memory_admission_poll_seconds == 1.0
 
 

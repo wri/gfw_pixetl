@@ -1,5 +1,5 @@
 from time import perf_counter
-from typing import Optional, Sequence
+from typing import Literal, Optional, Protocol, Sequence
 
 import numpy as np
 from numpy.ma import MaskedArray
@@ -12,6 +12,13 @@ from gfw_pixetl.tiles.utils.window_utils import read_window, write_window
 
 LOGGER = get_module_logger(__name__)
 
+WindowPhase = Literal["read", "computed"]
+
+
+class OnProgress(Protocol):
+    def __call__(self, phase: WindowPhase, nbytes: int = 0) -> None:
+        """Report that the window reached *phase*."""
+
 
 def transform(
     tile_id,
@@ -21,6 +28,7 @@ def transform(
     destination: Destination,
     additional_destinations: Sequence[Destination] = (),
     setup_seconds: float = 0.0,
+    on_progress: Optional[OnProgress] = None,
 ) -> Optional[str]:
     """Read, transform, and write one window, with coarse phase timings.
 
@@ -29,6 +37,11 @@ def transform(
     spent opening the source (*setup_seconds*, measured by the caller),
     reading and reprojecting, checking for data, calculating, converting
     the data type and writing every output.
+
+    *on_progress*, if given, is called with ``("read", nbytes)`` once the
+    input is in memory (*nbytes* excludes the mask), and with
+    ``("computed")`` once the calc and data type conversion, the window's
+    memory peak, are done. A window without data reports only "read".
     """
     total_started = perf_counter()
     out_file: Optional[str] = None
@@ -58,6 +71,8 @@ def transform(
     )
     read_seconds = perf_counter() - phase_started
     read_mb = masked_array.nbytes / 1000000
+    if on_progress is not None:
+        on_progress("read", masked_array.nbytes)
 
     phase_started = perf_counter()
     has_data = block_has_data(masked_array, tile_id)
@@ -79,6 +94,8 @@ def transform(
     )
     dtype_seconds = perf_counter() - phase_started
     del masked_array
+    if on_progress is not None:
+        on_progress("computed")
 
     phase_started = perf_counter()
     out_file = write_window(
